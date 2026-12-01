@@ -1,6 +1,6 @@
 {
     "oradaz_version": "3.0.11.16",
-    "schema_version": "3.0.11.16",
+    "schema_version": "3.0.12.01",
     "services": [
         {
             "name": "graph",
@@ -1643,7 +1643,7 @@
                         }
                     ],
                     "conditions": [
-                        "P1"
+                        "P2"
                     ]
                 },
                 {
@@ -1670,6 +1670,11 @@
                             "name": "[PARAMS]",
                             "value": "?$top=500"
                         }
+                    ],
+                    "expected_error_codes": [
+                        {
+                            "status": 403
+                        }
                     ]
                 },
                 {
@@ -1682,7 +1687,7 @@
                         }
                     ],
                     "conditions": [
-                        "P1"
+                        "P2"
                     ]
                 },
                 {
