@@ -4,9 +4,12 @@ mod common;
 use crate::common::default_test_config;
 use base64::prelude::*;
 use oradaz::collect::auth::tokens::Token;
+use oradaz::collect::dump::orchestration::events::PrereqOutcome;
+use oradaz::collect::dump::orchestration::prereq_task::prereq_outcome;
 use oradaz::collect::prerequisites::graph::{
     check_app_permissions, check_app_permissions_for_client_credentials,
-    check_app_permissions_for_managed_identity,
+    check_app_permissions_for_managed_identity, check_entra_roles_for_graph_with_pim,
+    check_entra_roles_for_graph_without_pim, check_sp_global_reader_role, pim_enabled_for_tenant,
 };
 use oradaz::collect::prerequisites::resources::check_available_subscriptions;
 use oradaz::collect::prerequisites::{PrereqCheckOptions, Prerequisites, UrlOverrides};
@@ -790,4 +793,271 @@ async fn test_exchange_client_credentials_with_role_returns_ok() {
     )
     .await;
     assert!(result.is_ok(), "Expected Ok(()), got: {result:?}");
+}
+
+/// A request timeout while checking prerequisites is a transport error, not a
+/// loss of rights: it must surface as `PrerequisiteTransport`.
+#[tokio::test]
+async fn organization_timeout_is_transport_error() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/organization"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "value": [] }))
+                .set_delay(std::time::Duration::from_secs(3)),
+        )
+        .mount(&mock)
+        .await;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let token = token_with_scopes("graph", REQUIRED_GRAPH_DELEGATED_SCOPES);
+
+    let result = Prerequisites::check_with_overrides(
+        &client,
+        &token,
+        options_with_overrides(
+            UrlOverrides {
+                graph: Some(mock.uri()),
+                resources: None,
+                exchange: None,
+            },
+            false,
+        ),
+    )
+    .await;
+    match result {
+        Err(err @ Error::PrerequisiteTransport(_)) => {
+            let Error::PrerequisiteTransport(inner) = &err else {
+                unreachable!()
+            };
+            assert!(
+                matches!(**inner, Error::CannotRetrieveOrganization),
+                "Expected CannotRetrieveOrganization inside, got: {inner:?}"
+            );
+            assert_eq!(err.to_string(), "CannotRetrieveOrganization");
+        }
+        other => panic!("Expected PrerequisiteTransport, got: {other:?}"),
+    }
+}
+
+// --- 5xx and 4xx responses during prerequisite checks ---
+
+/// Mounts a bare status response on `GET <p>`.
+async fn mount_status(mock: &MockServer, p: &str, status: u16) {
+    Mock::given(method("GET"))
+        .and(path(p))
+        .respond_with(ResponseTemplate::new(status).set_body_string("{}"))
+        .mount(mock)
+        .await;
+}
+
+/// Mounts a 200 `/organization` answer with or without the PIM service plan.
+async fn mount_organization(mock: &MockServer, pim: bool) {
+    let plans = if pim {
+        serde_json::json!([{
+            "servicePlanId": "eec0eb4f-6444-4f95-aba0-50c24d67f998",
+            "capabilityStatus": "Enabled"
+        }])
+    } else {
+        serde_json::json!([])
+    };
+    Mock::given(method("GET"))
+        .and(path("/v1.0/organization"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{ "assignedPlans": plans }]
+        })))
+        .mount(mock)
+        .await;
+}
+
+/// Asserts a transport error whose `Display` equals the inner error's.
+fn assert_transport(err: &Error, expected_display: &str) {
+    assert!(
+        matches!(err, Error::PrerequisiteTransport(_)),
+        "Expected PrerequisiteTransport, got: {err:?}"
+    );
+    assert_eq!(err.to_string(), expected_display);
+}
+
+const PIM_ROLES_PATH: &str = "/v1.0/roleManagement/directory/roleAssignmentScheduleInstances";
+const ROLES_PATH: &str = "/v1.0/roleManagement/directory/roleAssignments";
+
+#[tokio::test]
+async fn pim_enabled_for_tenant_5xx_is_transport_error() {
+    let mock = MockServer::start().await;
+    mount_status(&mock, "/v1.0/organization", 503).await;
+    let token = token_with_scopes("graph", REQUIRED_GRAPH_DELEGATED_SCOPES);
+    let err = pim_enabled_for_tenant(&reqwest::Client::new(), &token, true, &mock.uri(), 0)
+        .await
+        .unwrap_err();
+    assert_transport(&err, "CannotRetrieveOrganization");
+}
+
+#[tokio::test]
+async fn user_pim_roles_5xx_is_transport_error() {
+    let mock = MockServer::start().await;
+    mount_status(&mock, PIM_ROLES_PATH, 502).await;
+    let token = token_with_scopes("graph", REQUIRED_GRAPH_DELEGATED_SCOPES);
+    let (err, missing) =
+        check_entra_roles_for_graph_with_pim(&reqwest::Client::new(), &token, true, &mock.uri(), 0)
+            .await
+            .unwrap_err();
+    assert_transport(&err, "CannotRetrieveCurrentUserPIMEntraRoles");
+    assert!(missing.is_empty());
+}
+
+#[tokio::test]
+async fn user_roles_5xx_is_transport_error() {
+    let mock = MockServer::start().await;
+    mount_status(&mock, ROLES_PATH, 504).await;
+    let token = token_with_scopes("graph", REQUIRED_GRAPH_DELEGATED_SCOPES);
+    let (err, missing) = check_entra_roles_for_graph_without_pim(
+        &reqwest::Client::new(),
+        &token,
+        true,
+        &mock.uri(),
+        0,
+    )
+    .await
+    .unwrap_err();
+    assert_transport(&err, "CannotRetrieveCurrentUserEntraRoles");
+    assert!(missing.is_empty());
+}
+
+#[tokio::test]
+async fn sp_pim_roles_5xx_is_transport_error() {
+    let mock = MockServer::start().await;
+    mount_organization(&mock, true).await;
+    mount_status(&mock, PIM_ROLES_PATH, 503).await;
+    let token = token_with_roles("graph", REQUIRED_GRAPH_APP_ROLES);
+    let err = check_sp_global_reader_role(&reqwest::Client::new(), &token, true, &mock.uri(), 0)
+        .await
+        .unwrap_err();
+    assert_transport(&err, "CannotRetrieveServicePrincipalPIMEntraRoles");
+}
+
+#[tokio::test]
+async fn sp_roles_5xx_is_transport_error() {
+    let mock = MockServer::start().await;
+    mount_organization(&mock, false).await;
+    mount_status(&mock, ROLES_PATH, 503).await;
+    let token = token_with_roles("graph", REQUIRED_GRAPH_APP_ROLES);
+    let err = check_sp_global_reader_role(&reqwest::Client::new(), &token, true, &mock.uri(), 0)
+        .await
+        .unwrap_err();
+    assert_transport(&err, "CannotRetrieveServicePrincipalEntraRoles");
+}
+
+#[tokio::test]
+async fn managed_identity_app_roles_5xx_is_transport_error() {
+    let mock = MockServer::start().await;
+    mount_status(
+        &mock,
+        "/v1.0/servicePrincipals/sp-oid-1234/appRoleAssignments",
+        503,
+    )
+    .await;
+    let token = token_with_roles("graph", &[]);
+    let (err, missing) = check_app_permissions_for_managed_identity(
+        &reqwest::Client::new(),
+        &token,
+        true,
+        &mock.uri(),
+        0,
+    )
+    .await
+    .unwrap_err();
+    assert_transport(&err, "CannotRetrieveAppRoleAssignments");
+    assert!(missing.is_empty());
+}
+
+#[tokio::test]
+async fn subscriptions_5xx_is_transport_error() {
+    let mock = MockServer::start().await;
+    mount_status(&mock, "/subscriptions", 503).await;
+    let token = token_with_scopes("resources", &["user_impersonation"]);
+    let err = check_available_subscriptions(&reqwest::Client::new(), &token, true, &mock.uri(), 0)
+        .await
+        .unwrap_err();
+    assert_transport(&err, "CannotRetrieveSubscriptions");
+}
+
+async fn recheck_graph_user(mock: &MockServer) -> Result<(), Error> {
+    let token = token_with_scopes("graph", REQUIRED_GRAPH_DELEGATED_SCOPES);
+    Prerequisites::check_with_overrides(
+        &reqwest::Client::new(),
+        &token,
+        options_with_overrides(
+            UrlOverrides {
+                graph: Some(mock.uri()),
+                resources: None,
+                exchange: None,
+            },
+            false,
+        ),
+    )
+    .await
+}
+
+/// A 503 on `/organization` during a re-check is transient (bounded retry),
+/// not a definitive failure that would prompt the user or abort the run.
+#[tokio::test]
+async fn recheck_5xx_on_organization_is_transient() {
+    let mock = MockServer::start().await;
+    mount_status(&mock, "/v1.0/organization", 503).await;
+    let outcome = prereq_outcome("graph", recheck_graph_user(&mock).await);
+    assert!(
+        matches!(outcome, PrereqOutcome::Transient(ref m) if m == "CannotRetrieveOrganization"),
+        "Expected Transient, got: {outcome:?}"
+    );
+}
+
+/// A 403 stays a definitive failure: it is a real answer about the rights.
+#[tokio::test]
+async fn recheck_403_on_organization_stays_failure() {
+    let mock = MockServer::start().await;
+    mount_status(&mock, "/v1.0/organization", 403).await;
+    let outcome = prereq_outcome("graph", recheck_graph_user(&mock).await);
+    assert!(
+        matches!(outcome, PrereqOutcome::Failure(_)),
+        "Expected Failure, got: {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn subscriptions_403_stays_definitive_error() {
+    let mock = MockServer::start().await;
+    mount_status(&mock, "/subscriptions", 403).await;
+    let token = token_with_scopes("resources", &["user_impersonation"]);
+    let err = check_available_subscriptions(&reqwest::Client::new(), &token, true, &mock.uri(), 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::CannotRetrieveSubscriptions),
+        "Expected CannotRetrieveSubscriptions, got: {err:?}"
+    );
+}
+
+/// The initial check (`silent = false`) also reports a 5xx as a transport error.
+#[tokio::test]
+async fn startup_5xx_is_transport_error() {
+    let mock = MockServer::start().await;
+    mount_status(&mock, "/v1.0/organization", 503).await;
+    let token = token_with_scopes("graph", REQUIRED_GRAPH_DELEGATED_SCOPES);
+    let err = pim_enabled_for_tenant(&reqwest::Client::new(), &token, false, &mock.uri(), 0)
+        .await
+        .unwrap_err();
+    assert_transport(&err, "CannotRetrieveOrganization");
+
+    let mock = MockServer::start().await;
+    mount_status(&mock, "/subscriptions", 503).await;
+    let token = token_with_scopes("resources", &["user_impersonation"]);
+    let err = check_available_subscriptions(&reqwest::Client::new(), &token, false, &mock.uri(), 0)
+        .await
+        .unwrap_err();
+    assert_transport(&err, "CannotRetrieveSubscriptions");
 }

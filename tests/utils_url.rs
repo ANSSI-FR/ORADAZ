@@ -90,6 +90,7 @@ fn test_url_structure_creation() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
 
     assert_eq!(url.service_name, "graph");
@@ -158,6 +159,7 @@ fn url_arc_fields_serialize_without_wrapper() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
     let v: serde_json::Value = serde_json::to_value(&url).expect("serialize");
     // Arc-wrapped fields serialize as the bare value.
@@ -198,6 +200,7 @@ fn test_url_with_conditions() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
 
     assert_eq!(url.conditions, Some(conditions));
@@ -224,6 +227,7 @@ fn test_url_retry_increment() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
 
     assert_eq!(url.retry_number, 0);
@@ -455,6 +459,7 @@ fn test_url_pagination_nextlink_extraction() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
 
     let next_link = "https://graph.microsoft.com/v1.0/users?$skiptoken=abc123";
@@ -477,6 +482,7 @@ fn test_url_pagination_nextlink_extraction() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
 
     // Verify the URL contains the pagination token
@@ -558,6 +564,7 @@ fn test_batch_data_creation() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
 
     batch_data.initial_data.insert(
@@ -597,6 +604,7 @@ fn test_api_call_creation() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
 
     let api_call = ApiCall {
@@ -635,6 +643,7 @@ fn test_api_call_with_batch_data() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
 
     let batch_data = BatchData {
@@ -698,6 +707,9 @@ fn make_minimal_config() -> Config {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -1463,6 +1475,7 @@ fn make_graph_url(version: &str, api_name: &str, path: &str) -> Url {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -1486,6 +1499,7 @@ fn make_resource_url(api_name: &str, path: &str) -> Url {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -1512,6 +1526,7 @@ fn make_exchange_url(api_name: &str, path: &str) -> Url {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -2492,6 +2507,7 @@ fn url_force_single_serde_compat() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
     let json = serde_json::to_string(&url).unwrap();
     assert!(
@@ -2517,4 +2533,107 @@ fn url_force_single_serde_compat() {
         back.forced_single_tracker.is_none(),
         "the tracker is not reconstructed from the wire"
     );
+}
+
+// --- URLs declaring an extended per-API timeout are never batched ---
+
+fn graph_url(api: &str, timeout: Option<&str>) -> Url {
+    let behavior: HashMap<String, String> = timeout
+        .map(|t| HashMap::from([("http_timeout_seconds".to_string(), t.to_string())]))
+        .unwrap_or_default();
+    Url {
+        service_name: "graph".to_string(),
+        service_scopes: Arc::new(vec!["https://graph.microsoft.com/.default".to_string()]),
+        service_mandatory_auth: true,
+        api: api.to_string(),
+        url: format!("https://graph.microsoft.com/v1.0/{api}"),
+        conditions: None,
+        relationships: Arc::new(vec![]),
+        api_behavior: Arc::new(behavior),
+        expected_error_codes: None,
+        parent: None,
+        retry_number: 0,
+        rate_limit_retry_number: 0,
+        rate_limit_total_wait_secs: 0,
+        network_retry_number: 0,
+        force_single: false,
+        forced_single_tracker: None,
+        post_body: None,
+        timeout_strikes: 0,
+        stable_network_failures: 0,
+    }
+}
+
+fn batch_sub_urls(call: &ApiCall) -> Vec<String> {
+    let mut subs: Vec<String> = call
+        .batch_data
+        .as_ref()
+        .expect("batch call carries batch_data")
+        .initial_data
+        .values()
+        .map(|c| c.url.url.clone())
+        .collect();
+    subs.sort();
+    subs
+}
+
+fn only_call(items: Vec<ApiCallItem>) -> ApiCall {
+    assert_eq!(items.len(), 1);
+    match items.into_iter().next() {
+        Some(ApiCallItem::ApiCall(call)) => *call,
+        _ => panic!("expected a single ApiCall"),
+    }
+}
+
+#[test]
+fn extended_timeout_url_on_top_is_dispatched_single() {
+    let a = graph_url("a", None);
+    let b = graph_url("b", None);
+    let slow = graph_url("signIns", Some("120"));
+    let mut urls = vec![a.clone(), b.clone(), slow.clone()];
+    let call = only_call(ApiCall::from("graph", &mut urls, test_limits(3)).unwrap());
+    assert!(!call.is_batch);
+    assert_eq!(call.url.url, slow.url);
+    let rest: Vec<String> = urls.iter().map(|u| u.url.clone()).collect();
+    assert_eq!(rest, vec![a.url, b.url]);
+}
+
+#[test]
+fn extended_timeout_url_ends_batch_early() {
+    let a = graph_url("a", None);
+    let b = graph_url("b", None);
+    let slow = graph_url("signIns", Some("120"));
+    let mut urls = vec![slow.clone(), a.clone(), b.clone()];
+    let call = only_call(ApiCall::from("graph", &mut urls, test_limits(3)).unwrap());
+    assert!(call.is_batch);
+    let mut expected = vec![a.url, b.url];
+    expected.sort();
+    assert_eq!(batch_sub_urls(&call), expected);
+    assert_eq!(urls.len(), 1);
+    assert_eq!(urls[0].url, slow.url);
+    let call = only_call(ApiCall::from("graph", &mut urls, test_limits(3)).unwrap());
+    assert!(!call.is_batch);
+    assert_eq!(call.url.url, slow.url);
+}
+
+#[test]
+fn invalid_declared_timeout_keeps_batching() {
+    for value in ["abc", "0", ""] {
+        let fast = graph_url("a", None);
+        let odd = graph_url("odd", Some(value));
+        let mut urls = vec![fast, odd];
+        let call = only_call(ApiCall::from("graph", &mut urls, test_limits(3)).unwrap());
+        assert!(call.is_batch, "value {value:?} must not prevent batching");
+        assert_eq!(batch_sub_urls(&call).len(), 2);
+    }
+}
+
+#[test]
+fn dispatch_single_does_not_set_force_single() {
+    let slow = graph_url("signIns", Some("120"));
+    assert!(slow.dispatch_single());
+    let mut urls = vec![graph_url("a", None), slow];
+    let call = only_call(ApiCall::from("graph", &mut urls, test_limits(3)).unwrap());
+    assert!(!call.url.force_single);
+    assert!(call.url.forced_single_tracker.is_none());
 }

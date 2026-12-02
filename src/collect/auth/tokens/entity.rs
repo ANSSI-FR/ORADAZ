@@ -8,6 +8,7 @@ use crate::collect::prerequisites::Prerequisites;
 use crate::utils::client::OradazClient;
 use crate::utils::config::Config;
 use crate::utils::errors::Error;
+use crate::utils::stdin_read::track_operator_read;
 use crate::utils::ui::{self, dump_event};
 
 use log::{self, debug, error, info, trace, warn};
@@ -23,10 +24,10 @@ pub const REFRESH_TOKEN_EXPIRATION_THRESHOLD: i64 = 600;
 /// `Ok(0)` immediately; we log that no interactive resume is possible instead
 /// of silently swallowing the EOF and pretending the user acted.
 async fn wait_for_enter_or_eof(service: &str) {
-    match tokio::task::spawn_blocking(|| {
+    match track_operator_read(tokio::task::spawn_blocking(|| {
         let mut buf = String::new();
         io::stdin().read_line(&mut buf).map(|n| (n, buf))
-    })
+    }))
     .await
     {
         Ok(Ok((0, _))) => {
@@ -91,6 +92,17 @@ fn classify_refresh_prereq_result(result: &Result<(), Error>) -> RefreshPrereqDe
     }
 }
 
+/// Prerequisite-check result as shown to the operator: the transport marker
+/// wrapping a failure is an internal routing detail, so only the wrapped cause
+/// is displayed.
+fn displayed_prereq_result(result: &Result<(), Error>) -> Result<(), &Error> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(Error::PrerequisiteTransport(inner)) => Err(inner.as_ref()),
+        Err(other) => Err(other),
+    }
+}
+
 /// Re-verifies prerequisites after a successful token (re-)acquisition.
 ///
 /// Returns `Ok(())` to proceed with the new token. Transient failures (HTTP 429,
@@ -142,7 +154,10 @@ async fn recheck_prerequisites_after_refresh(
                 if attempts >= MAX_REFRESH_PREREQ_ATTEMPTS {
                     warn!(
                         "{:FL$}Prerequisite re-check for service {:?} kept failing after token (re)acquisition ({} attempts, last: {:?}); proceeding with the refreshed token — a genuine permission loss will resurface via API calls",
-                        "Token", service, attempts, result
+                        "Token",
+                        service,
+                        attempts,
+                        displayed_prereq_result(&result)
                     );
                     return Ok(());
                 }
@@ -152,7 +167,11 @@ async fn recheck_prerequisites_after_refresh(
                 let wait = 1u64 << attempts.min(4);
                 warn!(
                     "{:FL$}Prerequisite re-check for service {:?} failed after token (re)acquisition (attempt {}, {:?}); retrying in {}s — collection continues",
-                    "Token", service, attempts, result, wait
+                    "Token",
+                    service,
+                    attempts,
+                    displayed_prereq_result(&result),
+                    wait
                 );
                 tokio::time::sleep(Duration::from_secs(wait)).await;
             }
@@ -800,6 +819,25 @@ mod tests {
         ]);
         assert_eq!(form, expected);
         assert!(!form.contains_key("redirect_uri"));
+    }
+
+    #[test]
+    fn displayed_prereq_result_unwraps_the_transport_marker() {
+        let wrapped = Err(Error::PrerequisiteTransport(Box::new(
+            Error::CannotRetrieveOrganization,
+        )));
+        assert_eq!(
+            format!("{:?}", displayed_prereq_result(&wrapped)),
+            "Err(CannotRetrieveOrganization)"
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                displayed_prereq_result(&Err(Error::MissingAppPermission))
+            ),
+            "Err(MissingAppPermission)"
+        );
+        assert_eq!(format!("{:?}", displayed_prereq_result(&Ok(()))), "Ok(())");
     }
 
     /// The post-refresh prerequisite re-check is non-fatal on transient

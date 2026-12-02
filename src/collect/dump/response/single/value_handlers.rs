@@ -87,6 +87,7 @@ pub fn build_arg_next_url(response: &Response, api_call: &ApiCall) -> Option<Url
         forced_single_tracker: None,
         post_body: Some(new_body),
         timeout_strikes: 0,
+        stable_network_failures: 0,
     })
 }
 
@@ -145,6 +146,7 @@ pub async fn handle_next_link(
                     forced_single_tracker: None,
                     post_body: None,
                     timeout_strikes: api_call.url.timeout_strikes,
+                    stable_network_failures: 0,
                 });
             }
             None => {
@@ -396,6 +398,7 @@ fn build_expand_fallback(
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -520,7 +523,10 @@ pub async fn handle_expand_extract(
                 .note_bucket_progress(service, api);
         }
     } else {
-        // No children on any parent this page: a genuine empty page (yield).
+        // No children on any parent this page: a genuine empty page (yield). A
+        // processed 2xx page proves the endpoint answers, so the bucket is not
+        // stalled; it delivered nothing, so the expected-error breaker stays armed.
+        this.context.stats.note_liveness_progress(service, api);
         this.context.stats.record_empty_response(service, api);
     }
 
@@ -663,6 +669,7 @@ pub async fn handle_relationships(
                             forced_single_tracker: None,
                             post_body: None,
                             timeout_strikes: 0,
+                            stable_network_failures: 0,
                         };
                         new_urls.push(new_url);
                     }
@@ -747,6 +754,7 @@ mod tests {
                 forced_single_tracker: None,
                 post_body: None,
                 timeout_strikes: 0,
+                stable_network_failures: 0,
             },
             success_code: 200,
             value_pointer: "/value".to_string(),

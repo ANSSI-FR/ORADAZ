@@ -170,6 +170,11 @@ pub struct Metadata {
     /// the window collapsed repeatedly ("en rafale") versus dipped once.
     #[serde(default)]
     window_decreases_by_service: BTreeMap<String, u64>,
+    /// Per-service count of window halvings driven by transport failures (timeouts
+    /// with no common API, no throttling). A non-zero entry means the network path
+    /// to that service was congested; `inspect hints` turns it into a remediation.
+    #[serde(default)]
+    congestion_decreases_by_service: BTreeMap<String, u64>,
     /// Per-service count of effective AIMD additive increases — the **symmetric**
     /// companion to `window_decreases_by_service`. increases ≈ decreases ⇒ the
     /// window recovered after each collapse; decreases ≫ increases ⇒ it stayed
@@ -366,6 +371,11 @@ impl Metadata {
                 .get_all_decreases()
                 .into_iter()
                 .collect(),
+            congestion_decreases_by_service: dumper
+                .concurrency_controller
+                .get_all_congestion_decreases()
+                .into_iter()
+                .collect(),
             window_increases_by_service: dumper
                 .concurrency_controller
                 .get_all_increases()
@@ -519,6 +529,7 @@ mod tests {
             peak_backoff_active: 0,
             min_window_by_service: BTreeMap::new(),
             window_decreases_by_service: BTreeMap::new(),
+            congestion_decreases_by_service: BTreeMap::new(),
             window_increases_by_service: BTreeMap::new(),
             time_at_floor_secs_by_service: BTreeMap::new(),
             total_bytes_written: 0,
@@ -632,6 +643,7 @@ mod tests {
             peak_backoff_active: 0,
             min_window_by_service: BTreeMap::new(),
             window_decreases_by_service: BTreeMap::new(),
+            congestion_decreases_by_service: BTreeMap::new(),
             window_increases_by_service: BTreeMap::new(),
             time_at_floor_secs_by_service: BTreeMap::new(),
             total_bytes_written: 0,
@@ -692,6 +704,7 @@ mod tests {
             peak_backoff_active: 0,
             min_window_by_service: BTreeMap::new(),
             window_decreases_by_service: BTreeMap::new(),
+            congestion_decreases_by_service: BTreeMap::new(),
             window_increases_by_service: BTreeMap::new(),
             time_at_floor_secs_by_service: BTreeMap::new(),
             total_bytes_written: 0,
@@ -716,5 +729,77 @@ mod tests {
         assert_eq!(metadata.unexpected_errors, 6);
         assert_eq!(metadata.auth_errors, 3);
         assert_eq!(metadata.prerequisites_errors, 2);
+    }
+
+    #[test]
+    fn metadata_contains_congestion_decreases() {
+        let mut metadata = Metadata {
+            tenant: "test".to_string(),
+            collection_date: "2026-04-13".to_string(),
+            oradaz_version: "3.0.0".to_string(),
+            schema_version: "1.0.0".to_string(),
+            schema_hash: "ghi789".to_string(),
+            dump_duration_secs: 3600,
+            total_duration_secs: 3700,
+            database: "test-db".to_string(),
+            services: HashMap::new(),
+            tokens: vec![],
+            tables: vec![],
+            errors: 10,
+            expected_errors: 4,
+            unexpected_errors: 6,
+            non_http_errors: 0,
+            lost_data_errors: 0,
+            batch_single_fallbacks: 0,
+            forced_single_dispatches: 0,
+            batch_single_fallback_successes: 0,
+            batch_single_fallback_lost: 0,
+            auth_errors: 3,
+            prerequisites_errors: 2,
+            peak_rss_bytes: 0,
+            peak_pool_len: 0,
+            peak_writer_queue_pct: 0,
+            peak_writer_inflight_bytes: 0,
+            writer_budget_blocked_secs: 0,
+            writer_budget_blocked_count: 0,
+            writer_send_blocked_secs: 0,
+            writer_send_blocked_count: 0,
+            peak_backoff_active: 0,
+            min_window_by_service: BTreeMap::new(),
+            window_decreases_by_service: BTreeMap::new(),
+            congestion_decreases_by_service: BTreeMap::new(),
+            window_increases_by_service: BTreeMap::new(),
+            time_at_floor_secs_by_service: BTreeMap::new(),
+            total_bytes_written: 0,
+            slot_wait_events_by_service: BTreeMap::new(),
+            slot_wait_secs_by_service: BTreeMap::new(),
+            cooldown_active_secs_by_service: BTreeMap::new(),
+            retry_after_clamped_by_service: BTreeMap::new(),
+            pause_secs_by_service: BTreeMap::new(),
+            token_refreshes_by_service: BTreeMap::new(),
+            stall_events: 0,
+            breaker_skipped_by_api: BTreeMap::new(),
+            expand_cap_hits_by_api: BTreeMap::new(),
+            cooldown_escalated_by_api: BTreeMap::new(),
+            resp_sem_wait_ms_total: 0,
+            resp_mem_wait_ms_total: 0,
+            auth_prereq_secs: 0,
+            num_cpus: 0,
+        };
+
+        metadata
+            .congestion_decreases_by_service
+            .insert("graph".to_string(), 4);
+
+        let json: serde_json::Value = serde_json::to_value(&metadata).expect("serialize");
+        assert_eq!(json["congestion_decreases_by_service"]["graph"], 4);
+
+        // Archives written before the key existed stay readable.
+        let mut legacy = json.clone();
+        if let Some(obj) = legacy.as_object_mut() {
+            obj.remove("congestion_decreases_by_service");
+        }
+        let parsed: Metadata = serde_json::from_value(legacy).expect("legacy metadata");
+        assert!(parsed.congestion_decreases_by_service.is_empty());
     }
 }

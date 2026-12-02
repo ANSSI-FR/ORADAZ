@@ -8,6 +8,7 @@ use crate::utils::config::Config;
 use crate::utils::errors::Error;
 use crate::utils::logger::clear_progress_line;
 use crate::utils::logger::config as logger_config;
+use crate::utils::stdin_read::track_operator_read;
 use crate::utils::ui::prereq::show_prereq_failure_ui;
 
 use dashmap::DashMap;
@@ -25,6 +26,43 @@ use tokio::time::Duration;
 /// unavailable, so a multi-hour collection is not killed by a passing glitch; a
 /// genuinely-permanent auth failure short-circuits before this budget applies.
 const APP_CRED_REFRESH_MAX_WAIT: Duration = Duration::from_secs(900);
+
+/// Maps the result of a prerequisite re-check to the outcome sent to the
+/// coordinator: a transport error is transient (nothing is known about the
+/// rights), a 429 is a throttle, any other error is a definitive failure.
+pub fn prereq_outcome(service: &str, result: Result<(), Error>) -> PrereqOutcome {
+    match result {
+        Ok(()) => {
+            debug!(
+                "{:FL$}Prerequisites re-verified for service {:?}",
+                "Dumper", service
+            );
+            PrereqOutcome::Success
+        }
+        Err(Error::TooManyRequestsDuringPrerequisites(sec)) => {
+            warn!(
+                "{:FL$}Rate limited during prereq re-check for {:?}, will retry in {}s",
+                "Dumper", service, sec
+            );
+            PrereqOutcome::Throttled(sec)
+        }
+        Err(Error::PrerequisiteTransport(inner)) => {
+            let msg = inner.to_string();
+            warn!(
+                "{:FL$}Network error during prereq re-check for {:?}: {}",
+                "Dumper", service, msg
+            );
+            PrereqOutcome::Transient(msg)
+        }
+        Err(err) => {
+            warn!(
+                "{:FL$}Prerequisites re-check failed for service {:?}: {:?}",
+                "Dumper", service, err
+            );
+            PrereqOutcome::Failure(format!("{err:?}"))
+        }
+    }
+}
 
 /// One-shot prerequisite check for a single service.
 ///
@@ -85,33 +123,13 @@ pub async fn prereq_check_task(
     drop(token);
 
     let outcome = match check_result {
-        Ok(Ok(_)) => {
-            debug!(
-                "{:FL$}Prerequisites re-verified for service {:?}",
-                "Dumper", service
-            );
-            PrereqOutcome::Success
-        }
-        Ok(Err(Error::TooManyRequestsDuringPrerequisites(sec))) => {
-            warn!(
-                "{:FL$}Rate limited during prereq re-check for {:?}, will retry in {}s",
-                "Dumper", service, sec
-            );
-            PrereqOutcome::Throttled(sec)
-        }
-        Ok(Err(err)) => {
-            warn!(
-                "{:FL$}Prerequisites re-check failed for service {:?}: {:?}",
-                "Dumper", service, err
-            );
-            PrereqOutcome::Failure(format!("{err:?}"))
-        }
+        Ok(result) => prereq_outcome(&service, result),
         Err(_elapsed) => {
             warn!(
                 "{:FL$}Prerequisites re-check timed out for service {:?}",
                 "Dumper", service
             );
-            PrereqOutcome::Failure(format!(
+            PrereqOutcome::Transient(format!(
                 "Prerequisite check timed out after 30 seconds for service '{service}'"
             ))
         }
@@ -184,7 +202,7 @@ pub async fn prompt_and_resume_task(
     print!("  Press Enter to re-check prerequisites and resume collection...");
     let _ = io::stdout().flush();
 
-    let _ = prompt.read_line().await;
+    let _ = track_operator_read(prompt.read_line()).await;
     info!(
         "{:FL$}Operator acknowledged prerequisite failure for service {:?} — triggering re-check",
         "Dumper", service

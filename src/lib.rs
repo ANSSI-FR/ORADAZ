@@ -24,7 +24,7 @@ pub mod inspect;
 pub mod utils;
 
 pub const FL: usize = 25;
-pub const VERSION: &str = "3.0.11.16";
+pub const VERSION: &str = "3.0.12.02";
 pub const SCHEMA_URL: &str = "https://raw.githubusercontent.com/ANSSI-FR/ORADAZ/main/schema.json";
-pub const APP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36 Edg/146.0.0.0";
+pub const APP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0";
 pub const PUB_KEY: &[u8] = include_bytes!("keys/key.mlapub");

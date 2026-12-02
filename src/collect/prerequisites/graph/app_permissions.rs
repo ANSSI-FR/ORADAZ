@@ -3,9 +3,9 @@ use crate::collect::auth::tokens::Token;
 use crate::collect::prerequisites::graph::constants::{
     GRAPH_API_APP_ONLY_PERMISSIONS, GRAPH_API_PERMISSIONS,
 };
-use crate::collect::prerequisites::handle_429;
 use crate::collect::prerequisites::jwt_claims::parse_token_grants;
 use crate::collect::prerequisites::models::AppRoleAssignmentResponse;
+use crate::collect::prerequisites::{handle_5xx_at, handle_429};
 use crate::utils::errors::Error;
 
 use log::{debug, error, warn};
@@ -176,15 +176,42 @@ pub async fn check_app_permissions_for_managed_identity(
         {
             Ok(r) => r,
             Err(err) => {
-                error!(
-                    "{:FL$}Error querying appRoleAssignments for managed identity",
-                    "Prerequisites"
-                );
+                if silent {
+                    warn!(
+                        "{:FL$}Error querying appRoleAssignments for managed identity",
+                        "Prerequisites"
+                    );
+                } else {
+                    error!(
+                        "{:FL$}Error querying appRoleAssignments for managed identity",
+                        "Prerequisites"
+                    );
+                }
                 debug!("{:FL$}HTTP error: {:?}", "Prerequisites", err);
-                return Err((Error::CannotRetrieveAppRoleAssignments, vec![]));
+                return Err((
+                    Error::PrerequisiteTransport(Box::new(Error::CannotRetrieveAppRoleAssignments)),
+                    vec![],
+                ));
             }
         };
         let res = handle_429(res, default_retry_after).map_err(|e| (e, vec![]))?;
+        let message = format!(
+            "Error parsing appRoleAssignments response (HTTP {})",
+            res.status()
+        );
+        // Same level as the parsing-failure branch: silent re-check stays at debug.
+        let level = if silent {
+            log::Level::Debug
+        } else {
+            log::Level::Error
+        };
+        let res = handle_5xx_at(
+            res,
+            level,
+            &message,
+            Error::CannotRetrieveAppRoleAssignments,
+        )
+        .map_err(|e| (e, vec![]))?;
         let status = res.status();
         let body = match res.text().await {
             Ok(s) => s,
@@ -194,7 +221,10 @@ pub async fn check_app_permissions_for_managed_identity(
                     "Prerequisites"
                 );
                 debug!("{:FL$}{err:?}", "Prerequisites");
-                return Err((Error::CannotRetrieveAppRoleAssignments, vec![]));
+                return Err((
+                    Error::PrerequisiteTransport(Box::new(Error::CannotRetrieveAppRoleAssignments)),
+                    vec![],
+                ));
             }
         };
         let page: AppRoleAssignmentResponse = match serde_json::from_str(&body) {

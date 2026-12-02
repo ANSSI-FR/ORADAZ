@@ -52,6 +52,7 @@ fn create_test_url() -> OradazUrl {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -111,6 +112,7 @@ async fn test_api_request_successful_response() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -132,6 +134,34 @@ async fn test_api_request_successful_response() {
         }
         _ => panic!("Expected ResponseData message for successful response"),
     }
+}
+
+/// Smoke test: a client built with `forceHttp1` serves a request and reports
+/// HTTP/1.1. wiremock listens on plain `http://`, where reqwest already speaks
+/// HTTP/1.1 without prior knowledge, so this cannot tell `http1_only()` from
+/// the default client; the option's effect on the TLS ALPN negotiation is not
+/// covered here.
+#[tokio::test]
+async fn forced_http1_client_uses_http11() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ping"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&mock_server)
+        .await;
+
+    let mut config = default_test_config();
+    config.force_http1 = Some(true);
+    let client = OradazClient::new(&config).unwrap();
+    let res = client
+        .client
+        .get(format!("{}/ping", mock_server.uri()))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.version(), reqwest::Version::HTTP_11);
 }
 
 /// Integration guard for the HTTP-latency wiring: driving the *real*
@@ -175,6 +205,7 @@ async fn test_api_request_records_http_latency() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::clone(&stats),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -235,6 +266,7 @@ async fn test_api_request_malformed_json_response() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -295,6 +327,7 @@ async fn test_api_request_with_retry_after_header() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -366,6 +399,7 @@ async fn test_api_request_retry_backoff() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -419,6 +453,7 @@ async fn test_api_request_server_error() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -471,6 +506,7 @@ async fn test_pagination_aggregates_results() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -555,6 +591,7 @@ async fn test_batch_api_request() {
             forced_single_tracker: None,
             post_body: None,
             timeout_strikes: 0,
+            stable_network_failures: 0,
         },
         success_code: 200,
         value_pointer: "/responses".to_string(),
@@ -580,6 +617,7 @@ async fn test_batch_api_request() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -655,6 +693,7 @@ async fn test_exchange_batch_api_request() {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     };
     let mut urls = vec![
         make_url("mailboxes", "/Mailbox?PropertySet=All"),
@@ -695,6 +734,7 @@ async fn test_exchange_batch_api_request() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         api_call,
     );
@@ -781,6 +821,7 @@ async fn test_batch_api_request_with_error() {
             forced_single_tracker: None,
             post_body: None,
             timeout_strikes: 0,
+            stable_network_failures: 0,
         },
         success_code: 200,
         value_pointer: "/responses".to_string(),
@@ -806,6 +847,7 @@ async fn test_batch_api_request_with_error() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -849,6 +891,7 @@ async fn test_request_thread_missing_token() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -891,6 +934,7 @@ async fn missing_token_error_carries_forced_single_tracker() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(config),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     )
@@ -952,6 +996,7 @@ async fn non_json_429_is_routed_as_throttle() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -1008,6 +1053,7 @@ async fn non_json_500_is_routed_by_status() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -1066,6 +1112,7 @@ mod force_single_router {
             force_single: false,
             forced_single_tracker: None,
             timeout_strikes: 0,
+            stable_network_failures: 0,
         }
     }
 
@@ -1494,6 +1541,47 @@ mod force_single_loss {
     }
 }
 
+mod transport_accounting_rules {
+    use oradaz::collect::dump::request::{TransportAccounting, transport_accounting};
+    use oradaz::utils::stats::NetworkErrorKind;
+
+    fn flags(a: TransportAccounting) -> (bool, bool, bool) {
+        (a.congestion, a.stable_budget, a.timeout_strike)
+    }
+
+    /// A connect timeout is reported as a timeout AND a connect error: it must
+    /// feed neither congestion, the retry budget nor timeout escalation.
+    #[test]
+    fn connect_timeout_is_not_congestion_nor_budget() {
+        let a = transport_accounting(NetworkErrorKind::Timeout, true, false);
+        assert_eq!(flags(a), (false, false, false));
+    }
+
+    #[test]
+    fn read_timeout_still_counts() {
+        let a = transport_accounting(NetworkErrorKind::Timeout, false, false);
+        assert_eq!(flags(a), (true, true, true));
+    }
+
+    #[test]
+    fn batch_timeout_is_congestion_only() {
+        let a = transport_accounting(NetworkErrorKind::Timeout, false, true);
+        assert_eq!(flags(a), (true, false, false));
+    }
+
+    #[test]
+    fn other_failure_is_congestion_only() {
+        let a = transport_accounting(NetworkErrorKind::Other, false, false);
+        assert_eq!(flags(a), (true, false, false));
+    }
+
+    #[test]
+    fn connect_kind_counts_for_nothing() {
+        let a = transport_accounting(NetworkErrorKind::Connect, true, false);
+        assert_eq!(flags(a), (false, false, false));
+    }
+}
+
 mod timeout_escalation {
     use oradaz::collect::dump::request::escalated_timeout_secs;
 
@@ -1559,5 +1647,708 @@ mod timeout_escalation {
             120
         );
         assert_eq!(api_timeout_base_secs(30, std::iter::empty()), 30);
+    }
+}
+
+// ─── stop signal: unsent requests are skipped ────────────────────────────────
+
+mod stop_signal {
+    use super::*;
+    use oradaz::collect::dump::stop::{StopReason, StopSignal};
+
+    fn exchange_url(server_uri: &str, api: &str, path: &str) -> OradazUrl {
+        OradazUrl {
+            service_name: "exchange".to_string(),
+            service_scopes: Arc::new(vec!["https://outlook.office365.com/.default".to_string()]),
+            service_mandatory_auth: false,
+            api: api.to_string(),
+            url: format!("{server_uri}/adminapi/beta/test-tenant{path}"),
+            ..create_test_url()
+        }
+    }
+
+    fn context(
+        controller: Arc<ConcurrencyController>,
+        stop: Arc<StopSignal>,
+    ) -> oradaz::collect::dump::request::RequestExecutionContext {
+        context_with_ratelimit(controller, stop, Arc::new(RateLimitManager::default()))
+    }
+
+    fn context_with_ratelimit(
+        controller: Arc<ConcurrencyController>,
+        stop: Arc<StopSignal>,
+        ratelimit_manager: Arc<RateLimitManager>,
+    ) -> oradaz::collect::dump::request::RequestExecutionContext {
+        let config = default_test_config();
+        let tokens = Arc::new(DashMap::new());
+        let mut token = create_test_token();
+        token.service = "exchange".to_string();
+        tokens.insert(
+            Arc::from("exchange"),
+            Arc::new(TokenState::new(token.clone())),
+        );
+        token.service = "graph".to_string();
+        tokens.insert(Arc::from("graph"), Arc::new(TokenState::new(token)));
+        oradaz::collect::dump::request::RequestExecutionContext {
+            oradaz_client: OradazClient::new(&config).unwrap(),
+            tokens,
+            ratelimit_manager,
+            concurrency_controller: controller,
+            stats: Arc::new(oradaz::utils::stats::Stats::new()),
+            config: Arc::new(config),
+            stop,
+        }
+    }
+
+    fn single_call(url: String) -> ApiCall {
+        let mut call = create_test_api_call();
+        call.url.url = url;
+        call
+    }
+
+    fn drain_responses(rx: &mut mpsc::Receiver<ResponseMsg>) -> Vec<ResponseMsg> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn stopped_worker_does_not_send_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/applications"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"value": []})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let stop = Arc::new(StopSignal::new());
+        stop.trigger(StopReason::OperatorStop);
+        let (response_tx, mut response_rx) = mpsc::channel::<ResponseMsg>(64);
+        let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(64);
+        let thread = RequestsThread::new(
+            response_tx,
+            update_tx,
+            context(Arc::new(ConcurrencyController::default()), stop),
+            Box::new(single_call(format!("{}/v1.0/applications", server.uri()))),
+        );
+        thread.process().await;
+
+        match update_rx.try_recv() {
+            Ok(CoordinatorEvent::RequestCompleted {
+                count: 1, new_urls, ..
+            }) => {
+                assert!(new_urls.is_empty());
+            }
+            _ => panic!("Expected RequestCompleted {{ count: 1, new_urls: [] }}"),
+        }
+        assert!(drain_responses(&mut response_rx).is_empty());
+        // MockServer verifies `.expect(0)` on drop.
+    }
+
+    #[tokio::test]
+    async fn stop_releases_all_slots() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/applications"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_json(serde_json::json!({"value": []})),
+            )
+            .mount(&server)
+            .await;
+
+        let controller = Arc::new(ConcurrencyController::new(2, 2));
+        let stop = Arc::new(StopSignal::new());
+        let (response_tx, _response_rx) = mpsc::channel::<ResponseMsg>(256);
+        let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(256);
+        let mut workers = tokio::task::JoinSet::new();
+        for id in 0..10 {
+            let mut call = single_call(format!("{}/v1.0/applications", server.uri()));
+            call.id = id;
+            let thread = RequestsThread::new(
+                response_tx.clone(),
+                update_tx.clone(),
+                context(Arc::clone(&controller), Arc::clone(&stop)),
+                Box::new(call),
+            );
+            workers.spawn(async move { thread.process().await });
+        }
+        // Wait until the first two workers hold the slots and have sent; the
+        // other eight are parked on the window.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while server.received_requests().await.unwrap_or_default().len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the two slot holders must send");
+        stop.trigger(StopReason::OperatorStop);
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while workers.join_next().await.is_some() {}
+        })
+        .await;
+        assert!(drained.is_ok(), "workers must all finish after the stop");
+
+        assert_eq!(
+            controller
+                .get_all_in_flight()
+                .get("graph")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "every slot must be released"
+        );
+        drop(update_tx);
+        let mut completed = 0;
+        while let Ok(CoordinatorEvent::RequestCompleted { count, .. }) = update_rx.try_recv() {
+            completed += count;
+        }
+        // The two workers that sent report through the response module; the
+        // eight parked ones are skipped and complete here.
+        assert_eq!(completed, 8, "every skipped worker reports its completion");
+        let received = server.received_requests().await.unwrap_or_default().len();
+        assert_eq!(received, 2, "only the workers past the slot sent");
+    }
+
+    #[tokio::test]
+    async fn deadline_stopped_worker_records_lost_data() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+
+        // Single request.
+        let stop = Arc::new(StopSignal::new());
+        stop.trigger(StopReason::Deadline);
+        let (response_tx, mut response_rx) = mpsc::channel::<ResponseMsg>(64);
+        let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(64);
+        RequestsThread::new(
+            response_tx,
+            update_tx,
+            context(
+                Arc::new(ConcurrencyController::default()),
+                Arc::clone(&stop),
+            ),
+            Box::new(single_call(format!("{uri}/v1.0/applications"))),
+        )
+        .process()
+        .await;
+        let lost = drain_responses(&mut response_rx);
+        assert_eq!(lost.len(), 1);
+        match &lost[0] {
+            ResponseMsg::LostData(err, _) => {
+                assert_eq!(err.code, "DumpDeadline");
+                assert_eq!(err.status, 0);
+                assert!(!err.expected);
+                assert_eq!(
+                    err.message,
+                    "Not collected: maximum collection duration reached"
+                );
+            }
+            _ => panic!("Expected LostData"),
+        }
+        match update_rx.try_recv() {
+            Ok(CoordinatorEvent::RequestCompleted {
+                count: 1, new_urls, ..
+            }) => {
+                assert!(new_urls.is_empty());
+            }
+            _ => panic!("Expected a single RequestCompleted"),
+        }
+        assert!(update_rx.try_recv().is_err(), "exactly one completion");
+
+        // Batch: one LostData per sub-URL, one RequestCompleted.
+        let mut urls = vec![
+            exchange_url(&uri, "mailboxes", "/Mailbox?PropertySet=All"),
+            exchange_url(&uri, "recipients", "/Recipient?PropertySet=All"),
+        ];
+        let limits = RetryLimits {
+            retry: 5,
+            rate_limit_retry: 50,
+            rate_limit_max_wait_secs: 900,
+        };
+        let mut items = ApiCall::from("exchange", &mut urls, limits).unwrap();
+        let call = match items.pop() {
+            Some(ApiCallItem::ApiCall(call)) => call,
+            _ => panic!("Expected an ApiCall item"),
+        };
+        assert!(call.is_batch);
+        let (response_tx, mut response_rx) = mpsc::channel::<ResponseMsg>(64);
+        let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(64);
+        RequestsThread::new(
+            response_tx,
+            update_tx,
+            context(Arc::new(ConcurrencyController::default()), stop),
+            call,
+        )
+        .process()
+        .await;
+        let lost = drain_responses(&mut response_rx);
+        assert_eq!(lost.len(), 2, "one LostData per sub-URL");
+        let mut apis: Vec<String> = lost
+            .iter()
+            .map(|m| match m {
+                ResponseMsg::LostData(e, _) => {
+                    assert_eq!(e.code, "DumpDeadline");
+                    e.file.clone()
+                }
+                _ => panic!("Expected LostData"),
+            })
+            .collect();
+        apis.sort();
+        assert_eq!(apis, ["mailboxes", "recipients"]);
+        assert!(matches!(
+            update_rx.try_recv(),
+            Ok(CoordinatorEvent::RequestCompleted { count: 1, .. })
+        ));
+        assert!(update_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_rate_limit_wait_skips_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let ratelimit = Arc::new(RateLimitManager::default());
+        ratelimit.report_429("graph", Some(600));
+        let stop = Arc::new(StopSignal::new());
+        let (response_tx, mut response_rx) = mpsc::channel::<ResponseMsg>(64);
+        let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(64);
+        let thread = RequestsThread::new(
+            response_tx,
+            update_tx,
+            context_with_ratelimit(
+                Arc::new(ConcurrencyController::default()),
+                Arc::clone(&stop),
+                ratelimit,
+            ),
+            Box::new(single_call(format!("{}/v1.0/applications", server.uri()))),
+        );
+        let worker = tokio::spawn(async move { thread.process().await });
+
+        // The worker is parked in the cooldown wait.
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert!(
+            !worker.is_finished(),
+            "worker must be waiting out the cooldown"
+        );
+
+        stop.trigger(StopReason::OperatorStop);
+        tokio::time::timeout(std::time::Duration::from_secs(1), worker)
+            .await
+            .expect("the stop must interrupt the cooldown wait")
+            .expect("worker must not panic");
+
+        assert!(matches!(
+            update_rx.try_recv(),
+            Ok(CoordinatorEvent::RequestCompleted { count: 1, .. })
+        ));
+        assert!(drain_responses(&mut response_rx).is_empty());
+    }
+}
+
+// ─── congestion signalling ───────────────────────────────────────────────────
+
+/// Runs one `process` per API name against `base_url` with a shared controller.
+/// Every call carries a distinct API, so three transport failures would
+/// satisfy the congestion rule.
+async fn run_three_distinct_apis(base_url: &str, controller: &Arc<ConcurrencyController>) {
+    let config = default_test_config();
+    let mut calls = Vec::new();
+    for api in ["apiA", "apiB", "apiC"] {
+        let mut api_call = create_test_api_call();
+        api_call.url.api = api.to_string();
+        api_call.url.url = format!("{base_url}/v1.0/{api}");
+        let (response_tx, response_rx) = mpsc::channel::<ResponseMsg>(64);
+        let (update_tx, update_rx) = mpsc::channel::<CoordinatorEvent>(64);
+        let tokens = Arc::new(DashMap::new());
+        tokens.insert(
+            Arc::from("graph"),
+            Arc::new(TokenState::new(create_test_token())),
+        );
+        let thread = RequestsThread::new(
+            response_tx,
+            update_tx,
+            oradaz::collect::dump::request::RequestExecutionContext {
+                oradaz_client: OradazClient::new(&config).unwrap(),
+                tokens,
+                ratelimit_manager: Arc::new(RateLimitManager::default()),
+                concurrency_controller: Arc::clone(controller),
+                stats: Arc::new(oradaz::utils::stats::Stats::new()),
+                config: Arc::new(default_test_config()),
+                stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
+            },
+            Box::new(api_call),
+        );
+        calls.push(tokio::spawn(async move {
+            thread.process().await;
+            // Keep the receivers alive until the call is done.
+            drop((response_rx, update_rx));
+        }));
+    }
+    for call in calls {
+        call.await.unwrap();
+    }
+}
+
+/// A complete non-JSON 200 proves the round trip worked (proxy block page,
+/// captive portal): it is retried but never counted as congestion, even when
+/// several distinct APIs hit it.
+#[tokio::test]
+async fn non_json_success_body_is_not_congestion() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>blocked</html>"))
+        .mount(&mock_server)
+        .await;
+
+    let controller = Arc::new(ConcurrencyController::default());
+    run_three_distinct_apis(&mock_server.uri(), &controller).await;
+
+    assert_eq!(controller.congestion_epoch("graph"), 0);
+    assert_eq!(controller.current_window("graph"), 30);
+}
+
+/// A mock server that never answers within any client timeout: every request
+/// ends as a transport timeout. Time is paused in the tests that use it, so the
+/// timeouts elapse virtually.
+async fn hanging_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(100_000)))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Control for the test above: the same three distinct APIs timing out at the
+/// transport layer do halve the window.
+#[tokio::test(start_paused = true)]
+async fn timeouts_on_distinct_apis_are_congestion() {
+    let server = hanging_server().await;
+    let controller = Arc::new(ConcurrencyController::default());
+    run_three_distinct_apis(&server.uri(), &controller).await;
+
+    assert_eq!(controller.congestion_epoch("graph"), 1);
+    assert_eq!(controller.current_window("graph"), 15);
+}
+
+/// A refused connection is an outage, not congestion: three distinct APIs
+/// failing to connect leave the window untouched.
+#[tokio::test(start_paused = true)]
+async fn connect_failures_are_not_congestion() {
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let controller = Arc::new(ConcurrencyController::default());
+    run_three_distinct_apis(&format!("http://127.0.0.1:{closed_port}"), &controller).await;
+
+    assert_eq!(controller.congestion_epoch("graph"), 0);
+    assert_eq!(controller.current_window("graph"), 30);
+}
+
+// ─── per-URL budget of network retries ───────────────────────────────────────
+
+fn closed_port_url() -> String {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    format!("http://127.0.0.1:{port}")
+}
+
+/// Runs one `process` of `api_call` against a shared controller and returns the
+/// messages sent to the response module and the URLs re-queued.
+async fn process_once(
+    api_call: ApiCall,
+    controller: &Arc<ConcurrencyController>,
+) -> (Vec<ResponseMsg>, Vec<OradazUrl>) {
+    let config = default_test_config();
+    let (response_tx, mut response_rx) = mpsc::channel::<ResponseMsg>(64);
+    let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(64);
+    let tokens = Arc::new(DashMap::new());
+    tokens.insert(
+        Arc::from("graph"),
+        Arc::new(TokenState::new(create_test_token())),
+    );
+    let thread = RequestsThread::new(
+        response_tx,
+        update_tx,
+        oradaz::collect::dump::request::RequestExecutionContext {
+            oradaz_client: OradazClient::new(&config).unwrap(),
+            tokens,
+            ratelimit_manager: Arc::new(RateLimitManager::default()),
+            concurrency_controller: Arc::clone(controller),
+            stats: Arc::new(oradaz::utils::stats::Stats::new()),
+            config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
+        },
+        Box::new(api_call),
+    );
+    thread.process().await;
+    let mut responses = Vec::new();
+    while let Ok(m) = response_rx.try_recv() {
+        responses.push(m);
+    }
+    let mut requeued = Vec::new();
+    while let Ok(CoordinatorEvent::RequestCompleted { new_urls, .. }) = update_rx.try_recv() {
+        requeued.extend(new_urls);
+    }
+    (responses, requeued)
+}
+
+/// With a stable concurrency and the default limit (6), the 5th timeout of the
+/// same URL is re-queued and the 6th abandons it as `NetworkRetryLimit`.
+#[tokio::test(start_paused = true)]
+async fn network_retry_limit_abandons_at_exact_limit() {
+    let controller = Arc::new(ConcurrencyController::default());
+    let server = hanging_server().await;
+    let base = server.uri();
+    let mut url = create_test_url();
+    url.url = format!("{base}/v1.0/users");
+    for attempt in 1..=6 {
+        let mut api_call = create_test_api_call();
+        api_call.url = url.clone();
+        let (responses, requeued) = process_once(api_call, &controller).await;
+        if attempt < 6 {
+            assert!(responses.is_empty(), "attempt {attempt} must be retried");
+            assert_eq!(requeued.len(), 1);
+            url = requeued.into_iter().next().unwrap();
+            assert_eq!(url.stable_network_failures, attempt);
+        } else {
+            assert!(requeued.is_empty(), "the abandoned URL is not re-queued");
+            match responses.as_slice() {
+                [ResponseMsg::LostData(err, _)] => {
+                    assert_eq!(err.code, "NetworkRetryLimit");
+                    assert_eq!(err.status, 0);
+                }
+                _ => panic!("expected a single LostData(NetworkRetryLimit)"),
+            }
+        }
+    }
+}
+
+/// Connection failures never consume the network budget: after more attempts
+/// than the limit, the URL is still re-queued with a zero stable-failure count.
+#[tokio::test(start_paused = true)]
+async fn connect_errors_do_not_consume_network_budget() {
+    let controller = Arc::new(ConcurrencyController::default());
+    let mut url = create_test_url();
+    url.url = format!("{}/v1.0/users", closed_port_url());
+    for _ in 0..8 {
+        let mut api_call = create_test_api_call();
+        api_call.url = url.clone();
+        let (responses, requeued) = process_once(api_call, &controller).await;
+        assert!(
+            responses.is_empty(),
+            "a refused connection is never abandoned by the budget"
+        );
+        assert_eq!(requeued.len(), 1);
+        url = requeued.into_iter().next().unwrap();
+        assert_eq!(url.stable_network_failures, 0);
+    }
+    assert_eq!(controller.congestion_epoch("graph"), 0);
+}
+
+/// A failure whose report lowers the window was not sent at a stable
+/// concurrency: it does not count towards the budget.
+#[tokio::test(start_paused = true)]
+async fn failures_during_window_decrease_do_not_count() {
+    let controller = Arc::new(ConcurrencyController::default());
+    // Creates the service window, then two earlier failures on distinct APIs: the next one, on a third API, makes
+    // the rule trigger.
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    controller.report_transport_failure("graph", &["apiA"], 0);
+    controller.report_transport_failure("graph", &["apiB"], 0);
+    let server = hanging_server().await;
+    let mut api_call = create_test_api_call();
+    api_call.url.api = "apiC".to_string();
+    api_call.url.url = format!("{}/v1.0/apiC", server.uri());
+    let (responses, requeued) = process_once(api_call, &controller).await;
+
+    assert_eq!(controller.congestion_epoch("graph"), 1);
+    assert!(responses.is_empty());
+    assert_eq!(requeued.len(), 1);
+    assert_eq!(requeued[0].stable_network_failures, 0);
+}
+
+/// A batch envelope failure designates no sub-URL: it leaves
+/// `stable_network_failures` untouched.
+#[tokio::test(start_paused = true)]
+async fn batch_envelope_failures_do_not_count_toward_network_budget() {
+    use oradaz::utils::url::{GraphPostData, PostBatchData};
+    let base = closed_port_url();
+    let mut sub = create_test_url();
+    sub.url = format!("{base}/v1.0/users");
+    let mut batch_data = BatchData {
+        post_data: HashMap::new(),
+        initial_data: HashMap::new(),
+        id_field: "id".to_string(),
+        body_field: "body".to_string(),
+        status_field: "status".to_string(),
+        retry_after_field: "headers/Retry-After".to_string(),
+    };
+    batch_data.initial_data.insert(
+        "1".to_string(),
+        ApiCall {
+            id: 0,
+            url: sub.clone(),
+            success_code: 200,
+            value_pointer: "/value".to_string(),
+            is_batch: false,
+            batch_data: None,
+        },
+    );
+    batch_data
+        .post_data
+        .entry(String::from("requests"))
+        .or_default()
+        .push(PostBatchData::GraphPostData(GraphPostData {
+            id: "1".to_string(),
+            method: "GET".to_string(),
+            url: sub.url.clone(),
+            headers: None,
+        }));
+    let mut envelope = create_test_url();
+    envelope.api = "batch".to_string();
+    envelope.url = format!("{base}/v1.0/$batch");
+    let api_call = ApiCall {
+        id: 0,
+        url: envelope,
+        success_code: 200,
+        value_pointer: "/responses".to_string(),
+        is_batch: true,
+        batch_data: Some(batch_data),
+    };
+    let controller = Arc::new(ConcurrencyController::default());
+    let (responses, requeued) = process_once(api_call, &controller).await;
+
+    assert!(responses.is_empty());
+    assert_eq!(requeued.len(), 1);
+    assert_eq!(requeued[0].network_retry_number, 1);
+    assert_eq!(requeued[0].stable_network_failures, 0);
+}
+
+/// At the floor the window cannot drop, so the epoch stays put and the failure
+/// is counted as stable even when the trigger fires.
+#[tokio::test(start_paused = true)]
+async fn failures_at_floor_count_as_stable() {
+    let controller = Arc::new(ConcurrencyController::new(2, 4));
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    controller.report_429("graph"); // 4 -> 2 (floor)
+    controller.report_transport_failure("graph", &["apiA"], 0);
+    controller.report_transport_failure("graph", &["apiB"], 0);
+    let server = hanging_server().await;
+    let mut api_call = create_test_api_call();
+    api_call.url.api = "apiC".to_string();
+    api_call.url.url = format!("{}/v1.0/apiC", server.uri());
+    let (_, requeued) = process_once(api_call, &controller).await;
+
+    assert_eq!(controller.congestion_epoch("graph"), 0);
+    assert_eq!(requeued.len(), 1);
+    assert_eq!(requeued[0].stable_network_failures, 1);
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// Runs the real request thread against `mock_server` for one GET and returns
+/// the single message it emitted.
+async fn run_single_get(mock_server: &MockServer) -> ResponseMsg {
+    let mut api_call = create_test_api_call();
+    api_call.url.url = format!("{}/v1.0/applications", mock_server.uri());
+    let controller = Arc::new(ConcurrencyController::default());
+    let (mut responses, _requeued) = process_once(api_call, &controller).await;
+    assert_eq!(responses.len(), 1, "expected exactly one response message");
+    responses.remove(0)
+}
+
+/// Matches requests whose `Accept-Encoding` header lists the `gzip` token,
+/// whatever other codecs are advertised alongside it.
+struct AcceptsGzip;
+
+impl wiremock::Match for AcceptsGzip {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        request
+            .headers
+            .get("accept-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("gzip")))
+    }
+}
+
+/// The client advertises gzip: a mock that only answers requests whose
+/// `Accept-Encoding` lists `gzip` (any other request gets wiremock's 404).
+#[tokio::test]
+async fn request_advertises_gzip() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/applications"))
+        .and(AcceptsGzip)
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{ "id": "app-123" }]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    match run_single_get(&mock_server).await {
+        ResponseMsg::ResponseData(data) => assert_eq!(data.response.status, 200),
+        _ => panic!("Expected ResponseData: the request did not advertise gzip"),
+    }
+}
+
+/// A `Content-Encoding: gzip` body is decoded transparently.
+#[tokio::test]
+async fn gzip_body_is_decoded() {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "value": [{ "id": "app-123" }]
+    }))
+    .unwrap();
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/applications"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .insert_header("content-type", "application/json")
+                .set_body_bytes(gzip_bytes(&body)),
+        )
+        .mount(&mock_server)
+        .await;
+
+    match run_single_get(&mock_server).await {
+        ResponseMsg::ResponseData(data) => {
+            assert_eq!(data.response.status, 200);
+            assert_eq!(
+                data.response.content["value"],
+                serde_json::json!([{ "id": "app-123" }])
+            );
+        }
+        _ => panic!("Expected ResponseData for a gzip-encoded body"),
     }
 }

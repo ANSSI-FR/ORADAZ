@@ -123,8 +123,10 @@ static HINTS: &[(u16, &str, &str, &str)] = &[
     ),
     // Lost-data causes (status `0` = no HTTP response; the URL was abandoned).
     // Keyed on the synthetic status `0` that `DumpError` carries for these.
-    // The per-bucket liveness ceiling produces the first two; they are
-    // rare and high-signal (an endpoint genuinely stuck past `livenessCeilingSecs`).
+    // `ThrottleStalled` and `NetworkStalled` come from the per-bucket liveness
+    // ceiling (an endpoint stuck past `livenessCeilingSecs`); `NetworkRetryLimit`
+    // from the per-URL budget of request timeouts at a stable concurrency;
+    // `DumpDeadline` from the maximum collection duration.
     (
         0,
         "ThrottleStalled",
@@ -133,9 +135,21 @@ static HINTS: &[(u16, &str, &str, &str)] = &[
     ),
     (
         0,
+        "NetworkRetryLimit",
+        "The request kept timing out while the concurrency was stable, so it was abandoned after its network retry budget (`networkRetryLimit`). Its data is incomplete.",
+        "Check the network path from this workstation to Microsoft, then re-run from another network or try `forceHttp1`. If the losses concentrate on one API, it is more likely a slow endpoint: raise `httpTimeoutSeconds` for that service (`serviceOverrides`) or `networkRetryLimit`.",
+    ),
+    (
+        0,
         "NetworkStalled",
         "The endpoint kept failing at the transport layer (timeout / dropped connection / DNS) with no successful data write within the liveness ceiling, so it was abandoned. Its data is incomplete.",
         "Check network connectivity and any proxy configuration to the Microsoft endpoint, then re-run.",
+    ),
+    (
+        0,
+        "DumpDeadline",
+        "The configured maximum collection duration (`maxDumpDurationSecs`) was reached before this URL was requested or before its retry could be sent, so it was not collected. Its data is incomplete.",
+        "Raise or remove `maxDumpDurationSecs`, or run on a faster link, then re-run. `inspect logs` and the stats show which endpoints were slowest.",
     ),
     (
         0,
@@ -199,6 +213,14 @@ mod tests {
 
         let network = get_hint(Some(0), Some("NetworkStalled")).expect("NetworkStalled hint");
         assert!(network.explanation.contains("transport"));
+
+        let retry_limit =
+            get_hint(Some(0), Some("NetworkRetryLimit")).expect("NetworkRetryLimit hint");
+        assert!(retry_limit.explanation.contains("networkRetryLimit"));
+
+        let deadline = get_hint(Some(0), Some("DumpDeadline")).expect("DumpDeadline hint");
+        assert!(deadline.explanation.contains("maxDumpDurationSecs"));
+        assert!(deadline.remediation.contains("maxDumpDurationSecs"));
 
         let permanent = get_hint(Some(0), Some("UrlRetryLimit")).expect("UrlRetryLimit hint");
         assert!(permanent.explanation.contains("4xx/5xx"));

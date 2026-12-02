@@ -20,15 +20,17 @@ async fn liveness_disabled_when_ceiling_zero() {
 }
 
 /// With a ceiling set, a bucket that makes no progress is abandoned once the
-/// ceiling elapses. The first call seeds the baseline (so it is never abandoned
-/// on first contact), and the decision is keyed per `(service, api)`.
+/// ceiling of activity time elapses. A bucket without any activity is never
+/// abandoned, and the decision is keyed per `(service, api)`.
 #[tokio::test(start_paused = true)]
 async fn liveness_trips_after_ceiling_without_progress() {
     let stats = default_test_stats();
     stats.set_liveness_ceiling_secs(100);
 
-    // First contact seeds the baseline at t=0 → not abandoned.
+    // First contact: no activity yet → not abandoned.
     assert!(!stats.liveness_should_abandon("graph", "authMethods"));
+
+    let span = stats.liveness_activity("graph", &["authMethods"]);
 
     // Still within the ceiling.
     advance(Duration::from_secs(99)).await;
@@ -38,8 +40,9 @@ async fn liveness_trips_after_ceiling_without_progress() {
     advance(Duration::from_secs(1)).await;
     assert!(stats.liveness_should_abandon("graph", "authMethods"));
 
-    // A sibling bucket that just made first contact is measured independently.
+    // A sibling bucket with no activity is measured independently.
     assert!(!stats.liveness_should_abandon("graph", "users"));
+    drop(span);
 }
 
 /// `note_progress` (a data-writing success) resets the per-bucket timer, so an
@@ -49,14 +52,15 @@ async fn liveness_resets_on_progress() {
     let stats = default_test_stats();
     stats.set_liveness_ceiling_secs(100);
 
-    stats.note_progress("graph", "authMethods"); // baseline t=0
+    let span = stats.liveness_activity("graph", &["authMethods"]);
     advance(Duration::from_secs(150)).await;
-    // 150s with no further progress → stalled.
+    // 150s of activity with no progress → stalled.
     assert!(stats.liveness_should_abandon("graph", "authMethods"));
 
     // A success lands: timer resets, bucket is no longer abandoned.
     stats.note_progress("graph", "authMethods");
     assert!(!stats.liveness_should_abandon("graph", "authMethods"));
+    drop(span);
 }
 
 #[test]
@@ -719,4 +723,104 @@ fn batch_single_fallback_counters_record_and_total() {
     assert_eq!(stats.total_forced_single_dispatches(), 2);
     assert_eq!(stats.total_batch_single_fallback_successes(), 1);
     assert_eq!(stats.total_batch_single_fallback_lost(), 1);
+}
+
+/// Received body bytes are summed across calls and services; the total is
+/// in-memory only (never part of the serialized stats).
+#[test]
+fn body_bytes_accumulate_per_service() {
+    let stats = default_test_stats();
+    assert_eq!(stats.body_bytes_total(), 0);
+    stats.record_body_bytes("graph", 100);
+    stats.record_body_bytes("arm", 50);
+    assert_eq!(stats.body_bytes_total(), 150);
+}
+
+/// A liveness-only progress mark resets the bucket's timer but leaves the
+/// expected-error breaker armed (the bucket delivered no data).
+#[tokio::test(start_paused = true)]
+async fn liveness_progress_keeps_breaker_armed() {
+    let stats = default_test_stats();
+    stats.set_liveness_ceiling_secs(1);
+    stats.set_breaker_threshold(1);
+
+    let span = stats.liveness_activity("graph", &["x"]);
+    stats.note_liveness_progress("graph", "x");
+    advance(Duration::from_secs(2)).await;
+    assert!(stats.liveness_should_abandon("graph", "x"));
+    stats.note_liveness_progress("graph", "x");
+
+    assert!(!stats.liveness_should_abandon("graph", "x"));
+    assert!(stats.record_expected_error_streak("graph", "x"));
+    drop(span);
+}
+
+/// Time outside any activity span (queued in the pool, waiting for a slot)
+/// does not count toward the liveness ceiling.
+#[tokio::test(start_paused = true)]
+async fn liveness_ignores_time_out_of_flight() {
+    let stats = Arc::new(Stats::new());
+    stats.set_liveness_ceiling_secs(100);
+    stats.note_progress("graph", "a");
+    let span = stats.liveness_activity("graph", &["a"]);
+    advance(Duration::from_secs(50)).await;
+    drop(span);
+    advance(Duration::from_secs(1000)).await; // queued: not counted
+    let span = stats.liveness_activity("graph", &["a"]);
+    advance(Duration::from_secs(49)).await;
+    assert!(!stats.liveness_should_abandon("graph", "a"));
+    advance(Duration::from_secs(1)).await;
+    assert!(stats.liveness_should_abandon("graph", "a"));
+    drop(span);
+}
+
+/// Overlapping spans of one bucket count once: wall time, not the sum.
+#[tokio::test(start_paused = true)]
+async fn liveness_overlapping_spans_count_once() {
+    let stats = Arc::new(Stats::new());
+    stats.set_liveness_ceiling_secs(100);
+    let s1 = stats.liveness_activity("graph", &["a"]);
+    let s2 = stats.liveness_activity("graph", &["a"]);
+    advance(Duration::from_secs(60)).await;
+    drop(s1);
+    drop(s2);
+    assert!(!stats.liveness_should_abandon("graph", "a"));
+}
+
+/// A bucket that never had an activity span is never abandoned.
+#[tokio::test(start_paused = true)]
+async fn liveness_never_active_bucket_not_abandoned() {
+    let stats = Arc::new(Stats::new());
+    stats.set_liveness_ceiling_secs(1);
+    assert!(!stats.liveness_should_abandon("graph", "a"));
+    advance(Duration::from_secs(10)).await;
+    assert!(!stats.liveness_should_abandon("graph", "a"));
+}
+
+/// Progress during an open span restarts the count from that instant.
+#[tokio::test(start_paused = true)]
+async fn liveness_progress_while_active_restarts_count() {
+    let stats = Arc::new(Stats::new());
+    stats.set_liveness_ceiling_secs(100);
+    let span = stats.liveness_activity("graph", &["a"]);
+    advance(Duration::from_secs(90)).await;
+    stats.note_progress("graph", "a");
+    advance(Duration::from_secs(90)).await;
+    assert!(!stats.liveness_should_abandon("graph", "a"));
+    advance(Duration::from_secs(10)).await;
+    assert!(stats.liveness_should_abandon("graph", "a"));
+    drop(span);
+}
+
+/// A batch span covers each of its buckets.
+#[tokio::test(start_paused = true)]
+async fn liveness_span_covers_every_bucket() {
+    let stats = Arc::new(Stats::new());
+    stats.set_liveness_ceiling_secs(10);
+    let span = stats.liveness_activity("graph", &["a", "b"]);
+    advance(Duration::from_secs(10)).await;
+    assert!(stats.liveness_should_abandon("graph", "a"));
+    assert!(stats.liveness_should_abandon("graph", "b"));
+    assert!(!stats.liveness_should_abandon("graph", "c"));
+    drop(span);
 }

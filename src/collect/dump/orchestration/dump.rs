@@ -276,6 +276,7 @@ pub async fn dump(dumper: &mut Dumper, dump_started: Arc<AtomicBool>) -> Result<
             concurrency_controller: Arc::clone(&dumper.concurrency_controller),
             stats: Arc::clone(&dumper.stats),
             config: Arc::new(dumper.config.clone()),
+            stop: Arc::clone(&dumper.stop),
         };
         async move {
             let request_module: RequestModule = RequestModule::new(
@@ -353,15 +354,6 @@ pub async fn dump(dumper: &mut Dumper, dump_started: Arc<AtomicBool>) -> Result<
     }
     drop(response_sender);
 
-    // The coordinator stopped abnormally yet both modules shut down cleanly above, so
-    // this was a user-initiated cancellation (SIGINT menu / SIGTERM) — not a module
-    // failure, which would have surfaced its own error from the join handles above and
-    // returned before reaching here. Report it as such; the caller marks the archive
-    // '.broken' and renders the matching fatal block.
-    if !completed_normally {
-        return Err(Error::Cancelled);
-    }
-
     match lock_result(
         &tables,
         "Dumper",
@@ -382,6 +374,16 @@ pub async fn dump(dumper: &mut Dumper, dump_started: Arc<AtomicBool>) -> Result<
             return Err(Error::MetadataLock);
         }
     }
+    // The coordinator stopped abnormally yet both modules shut down cleanly above, so
+    // this was a user-initiated cancellation (SIGINT menu / SIGTERM) — not a module
+    // failure, which would have surfaced its own error from the join handles above and
+    // returned before reaching here. The table metadata is loaded first so the caller
+    // can still record metadata.json/stats.json; it then marks the archive '.broken'
+    // and renders the matching fatal block.
+    if !completed_normally {
+        return Err(Error::Cancelled);
+    }
+
     {
         let mut service_names: Vec<String> = dumper
             .stats

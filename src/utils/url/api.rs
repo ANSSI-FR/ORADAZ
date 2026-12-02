@@ -113,6 +113,7 @@ impl Api {
             // Exchange `InvokeCommand`); absent means the plain GET path.
             post_body,
             timeout_strikes: 0,
+            stable_network_failures: 0,
         })
     }
 

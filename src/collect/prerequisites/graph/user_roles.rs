@@ -1,10 +1,10 @@
 use crate::FL;
 use crate::collect::auth::tokens::{REFRESH_TOKEN_EXPIRATION_THRESHOLD, Token};
 use crate::collect::prerequisites::graph::constants::{ENTRA_ROLE_NAMES, REQUIRED_ENTRA_ROLES};
-use crate::collect::prerequisites::handle_429;
 use crate::collect::prerequisites::models::{
     PIMRoleAssignmentScheduleInstancesResponse, RoleAssignmentResponse,
 };
+use crate::collect::prerequisites::{handle_5xx, handle_429};
 use crate::utils::errors::Error;
 
 use chrono::{DateTime, Utc};
@@ -71,17 +71,35 @@ pub async fn check_entra_roles_for_graph_with_pim(
         .await
     {
         Err(err) => {
-            error!(
-                "{:FL$}Error performing request to retrieve PIM active assignments for current user",
-                "Prerequisites"
-            );
+            if silent {
+                warn!(
+                    "{:FL$}Error performing request to retrieve PIM active assignments for current user",
+                    "Prerequisites"
+                );
+            } else {
+                error!(
+                    "{:FL$}Error performing request to retrieve PIM active assignments for current user",
+                    "Prerequisites"
+                );
+            }
             debug!("{:FL$}HTTP request error: {:?}", "Prerequisites", err);
-            return Err((Error::CannotRetrieveCurrentUserPIMEntraRoles, vec![]));
+            return Err((
+                Error::PrerequisiteTransport(Box::new(
+                    Error::CannotRetrieveCurrentUserPIMEntraRoles,
+                )),
+                vec![],
+            ));
         }
         Ok(res) => res,
     };
-    let res = crate::collect::prerequisites::handle_429(res, default_retry_after)
-        .map_err(|e| (e, vec![]))?;
+    let res = handle_429(res, default_retry_after).map_err(|e| (e, vec![]))?;
+    let res = handle_5xx(
+        res,
+        silent,
+        "Error parsing PIM role assignments for current user",
+        Error::CannotRetrieveCurrentUserPIMEntraRoles,
+    )
+    .map_err(|e| (e, vec![]))?;
     let status = res.status();
     let response: String = match res.text().await {
         Ok(s) => s,
@@ -98,7 +116,12 @@ pub async fn check_entra_roles_for_graph_with_pim(
                 );
             }
             debug!("{:FL$}Response text error: {:?}", "Prerequisites", err);
-            return Err((Error::CannotRetrieveCurrentUserPIMEntraRoles, vec![]));
+            return Err((
+                Error::PrerequisiteTransport(Box::new(
+                    Error::CannotRetrieveCurrentUserPIMEntraRoles,
+                )),
+                vec![],
+            ));
         }
     };
 
@@ -271,16 +294,33 @@ pub async fn check_entra_roles_for_graph_without_pim(
         .await
     {
         Err(err) => {
-            error!(
-                "{:FL$}Cannot retrieve Entra role assignments for current user",
-                "Prerequisites"
-            );
+            if silent {
+                warn!(
+                    "{:FL$}Cannot retrieve Entra role assignments for current user",
+                    "Prerequisites"
+                );
+            } else {
+                error!(
+                    "{:FL$}Cannot retrieve Entra role assignments for current user",
+                    "Prerequisites"
+                );
+            }
             debug!("{:FL$}HTTP request error: {:?}", "Prerequisites", err);
-            return Err((Error::CannotRetrieveCurrentUserEntraRoles, vec![]));
+            return Err((
+                Error::PrerequisiteTransport(Box::new(Error::CannotRetrieveCurrentUserEntraRoles)),
+                vec![],
+            ));
         }
         Ok(res) => res,
     };
     let res = handle_429(res, default_retry_after).map_err(|e| (e, vec![]))?;
+    let res = handle_5xx(
+        res,
+        silent,
+        "Error parsing role assignments for current user",
+        Error::CannotRetrieveCurrentUserEntraRoles,
+    )
+    .map_err(|e| (e, vec![]))?;
     let status = res.status();
     let response: String = match res.text().await {
         Ok(s) => s,
@@ -297,7 +337,10 @@ pub async fn check_entra_roles_for_graph_without_pim(
                 );
             }
             debug!("{:FL$}Response text error: {:?}", "Prerequisites", err);
-            return Err((Error::CannotRetrieveCurrentUserEntraRoles, vec![]));
+            return Err((
+                Error::PrerequisiteTransport(Box::new(Error::CannotRetrieveCurrentUserEntraRoles)),
+                vec![],
+            ));
         }
     };
 

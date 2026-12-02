@@ -2,6 +2,7 @@ use crate::FL;
 use crate::collect::dump::Dumper;
 use crate::collect::dump::request::RequestMsg;
 use crate::collect::dump::response::{DumpError, ResponseMsg};
+use crate::collect::dump::stop::{StopReason, StopSignal};
 use crate::utils::config::Config;
 use crate::utils::errors::Error;
 use crate::utils::mutex::lock_force;
@@ -24,20 +25,85 @@ pub static REQUEST_ID_GEN: AtomicU32 = AtomicU32::new(1);
 /// Used to limit the tail-slice clone to O(20) instead of O(N) per dispatch iteration.
 const MAX_BATCH_SIZE: usize = 20;
 
+/// Turns every URL of the pool, paused services included, into a
+/// `DumpDeadline` lost-data error.
+///
+/// Each converted URL is accounted for like an abandoned `ApiCallItem::ApiCallError`
+/// in the main dispatch loop: it is counted into `current_counter` and its
+/// `ResponseMsg::DumpError` yields one `RequestCompleted`, so the coordinator's
+/// end condition is reached once the error threads have written them. URLs the
+/// response channel has no room for stay in the pool and are converted by a
+/// later call.
+fn convert_pool_to_deadline_losses(
+    dumper: &Dumper,
+    response_sender: &Sender<ResponseMsg>,
+    progress_state: &Arc<Mutex<ProgressState>>,
+) {
+    let mut converted = 0usize;
+    'pool: for mut entry in dumper.current_urls.iter_mut() {
+        let urls = entry.value_mut();
+        while let Some(url) = urls.last() {
+            let Ok(permit) = response_sender.try_reserve() else {
+                break 'pool;
+            };
+            let id = REQUEST_ID_GEN.fetch_add(1, Ordering::SeqCst);
+            permit.send(ResponseMsg::DumpError(
+                Box::new(DumpError {
+                    folder: url.service_name.clone(),
+                    file: url.api.clone(),
+                    url: url.url.clone(),
+                    status: 0,
+                    code: String::from("DumpDeadline"),
+                    message: String::from("Not collected: maximum collection duration reached"),
+                    expected: false,
+                    forced_single_tracker: url.forced_single_tracker.clone(),
+                    full_response: None,
+                    post_data: None,
+                }),
+                id,
+            ));
+            urls.pop();
+            converted += 1;
+        }
+    }
+    if converted == 0 {
+        return;
+    }
+    debug!(
+        "{:FL$}Maximum collection duration reached: {} pooled URL(s) recorded as not collected",
+        "Dumper", converted
+    );
+    dumper
+        .current_counter
+        .fetch_add(converted, Ordering::Release);
+    let mut prog = lock_force(progress_state);
+    prog.in_flight = dumper.current_counter.load(Ordering::Acquire) as u64;
+}
+
 /// Dispatches available URLs as API calls to the request module.
 ///
 /// Services listed in `paused_services` are skipped — their URLs remain in
 /// `current_urls` and will be dispatched once the corresponding
 /// `CoordinatorEvent::PrereqResult` (with a successful `PrereqOutcome`) is
 /// received.
+///
+/// Once `stop` carries `StopReason::Deadline`, nothing is sent any more: every
+/// pooled URL, including those of paused services, is recorded as lost
+/// (`DumpDeadline`) instead.
 pub async fn dispatch_requests(
     dumper: &mut Dumper,
     request_sender: &Sender<RequestMsg>,
     response_sender: &Sender<ResponseMsg>,
     progress_state: &Arc<Mutex<ProgressState>>,
     paused_services: &HashSet<Arc<str>>,
+    stop: &StopSignal,
 ) -> Result<(), Error> {
     trace!("{:FL$}Dispatching requests", "Dumper");
+
+    if stop.reason() == Some(StopReason::Deadline) {
+        convert_pool_to_deadline_losses(dumper, response_sender, progress_state);
+        return Ok(());
+    }
 
     let mut items_sent_in_burst = 0;
     // Holds a fatal ApiCall construction error so it can be handled after the

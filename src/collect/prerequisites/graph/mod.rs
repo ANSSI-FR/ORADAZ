@@ -14,11 +14,11 @@ pub use user_roles::{
 
 use crate::FL;
 use crate::collect::auth::tokens::Token;
-use crate::collect::prerequisites::handle_429;
 use crate::collect::prerequisites::models::OrganizationResponse;
+use crate::collect::prerequisites::{handle_5xx, handle_429};
 use crate::utils::errors::Error;
 
-use log::{debug, error};
+use log::{debug, error, warn};
 use reqwest::Client;
 
 const PIM_SERVICE_PLAN_ID: &str = "eec0eb4f-6444-4f95-aba0-50c24d67f998";
@@ -91,16 +91,31 @@ pub async fn pim_enabled_for_tenant(
         .await
     {
         Err(err) => {
-            error!(
-                "{:FL$}Cannot retrieve organization to check PIM status",
-                "Prerequisites"
-            );
+            if silent {
+                warn!(
+                    "{:FL$}Cannot retrieve organization to check PIM status",
+                    "Prerequisites"
+                );
+            } else {
+                error!(
+                    "{:FL$}Cannot retrieve organization to check PIM status",
+                    "Prerequisites"
+                );
+            }
             debug!("{:FL$}{:?}", "Prerequisites", err);
-            return Err(Error::CannotRetrieveOrganization);
+            return Err(Error::PrerequisiteTransport(Box::new(
+                Error::CannotRetrieveOrganization,
+            )));
         }
         Ok(res) => res,
     };
     let res = handle_429(res, default_retry_after)?;
+    let res = handle_5xx(
+        res,
+        silent,
+        "Error parsing organization",
+        Error::CannotRetrieveOrganization,
+    )?;
     let status = res.status();
     let response: String = match res.text().await {
         Ok(s) => s,
@@ -117,7 +132,9 @@ pub async fn pim_enabled_for_tenant(
                 );
             }
             debug!("{:FL$}{:?}", "Prerequisites", err);
-            return Err(Error::CannotRetrieveOrganization);
+            return Err(Error::PrerequisiteTransport(Box::new(
+                Error::CannotRetrieveOrganization,
+            )));
         }
     };
 

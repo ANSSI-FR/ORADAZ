@@ -25,6 +25,7 @@ fn make_api_call(expected_error_codes: Option<Vec<ExpectedErrorCode>>) -> ApiCal
             forced_single_tracker: None,
             post_body: None,
             timeout_strikes: 0,
+            stable_network_failures: 0,
         },
         success_code: 200,
         value_pointer: "/value".to_string(),

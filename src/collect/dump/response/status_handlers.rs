@@ -323,15 +323,11 @@ pub async fn handle_unexpected_status(
                 .stats
                 .record_retry(&api_call.url.service_name, &api_call.url.api);
             return vec![url];
-        } else if status == 404 || status == 409 {
-            // 404 (resource gone / not found) and 409 (state conflict, e.g. a
-            // locked exchange mailbox) are never permission signals, so they
-            // must not pause the whole service for a prerequisite re-check.
-            // They retry on the standard budget, like undeclared 2xx/3xx.
-            standard_retry_urls = this.prepare_retries(vec![api_call.url.clone()]);
-        } else if status >= 400 {
-            // 403 and other 4xx (401/404/409 handled above): potential
-            // prerequisite failure → re-check, decrement retry budget.
+        } else if status == 403 {
+            // Only a 403 is a permission signal: pause the service for a
+            // prerequisite re-check and decrement the retry budget. Every other
+            // unexpected status (other 4xx included) consumes the standard retry
+            // budget below and ends as `UrlRetryLimit` if it persists.
             let retried_urls = this.prepare_retries(vec![api_call.url.clone()]);
             if let Some(url) = retried_urls.into_iter().next() {
                 this.send_to_update(CoordinatorEvent::NewError(
@@ -341,16 +337,16 @@ pub async fn handle_unexpected_status(
                 .await;
             }
         } else {
-            // An undeclared 2xx or a 3xx for this API: not a prerequisite failure
-            // and retrying the exact request rarely helps, but consume the
-            // standard retry budget (urlRetryLimit) without pausing the service
-            // for a permission re-check. The URLs are re-dispatched via the
+            // An undeclared 2xx, a 3xx or a non-403 4xx (404, 409, 400, ...): not
+            // a prerequisite failure. Consume the standard retry budget
+            // (urlRetryLimit) without pausing the service for a permission
+            // re-check. The URLs are re-dispatched via the
             // return value; dispatch abandons them as UrlRetryLimit on exhaustion.
             standard_retry_urls = this.prepare_retries(vec![api_call.url.clone()]);
         }
     }
-    // Emit structured event and write DumpError for expected errors, 4xx prereq
-    // errors and undeclared 2xx/3xx statuses. Those write one entry per retry
+    // Emit structured event and write DumpError for expected errors, 403
+    // prereq errors and other unexpected statuses (undeclared 2xx/3xx, 4xx). Those write one entry per retry
     // attempt (useful for diagnosing error code evolution); 5xx and 401 return
     // early above and so avoid per-attempt writes (both transient, low
     // diagnostic value).

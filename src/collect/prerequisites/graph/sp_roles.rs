@@ -9,10 +9,10 @@
 use crate::FL;
 use crate::collect::auth::tokens::{REFRESH_TOKEN_EXPIRATION_THRESHOLD, Token};
 use crate::collect::prerequisites::graph::pim_enabled_for_tenant;
-use crate::collect::prerequisites::handle_429;
 use crate::collect::prerequisites::models::{
     PIMRoleAssignmentScheduleInstancesResponse, RoleAssignmentResponse,
 };
+use crate::collect::prerequisites::{handle_5xx, handle_429};
 use crate::utils::errors::Error;
 
 use chrono::{DateTime, Utc};
@@ -111,16 +111,31 @@ async fn check_sp_global_reader_role_with_pim(
         .await
     {
         Err(err) => {
-            error!(
-                "{:FL$}Error performing request to retrieve PIM active assignments for service principal",
-                "Prerequisites"
-            );
+            if silent {
+                warn!(
+                    "{:FL$}Error performing request to retrieve PIM active assignments for service principal",
+                    "Prerequisites"
+                );
+            } else {
+                error!(
+                    "{:FL$}Error performing request to retrieve PIM active assignments for service principal",
+                    "Prerequisites"
+                );
+            }
             debug!("{:FL$}HTTP request error: {:?}", "Prerequisites", err);
-            return Err(Error::CannotRetrieveServicePrincipalPIMEntraRoles);
+            return Err(Error::PrerequisiteTransport(Box::new(
+                Error::CannotRetrieveServicePrincipalPIMEntraRoles,
+            )));
         }
         Ok(res) => res,
     };
     let res = handle_429(res, default_retry_after)?;
+    let res = handle_5xx(
+        res,
+        silent,
+        "Error parsing PIM role assignments for service principal",
+        Error::CannotRetrieveServicePrincipalPIMEntraRoles,
+    )?;
     let status = res.status();
     let response: String = match res.text().await {
         Ok(s) => s,
@@ -137,7 +152,9 @@ async fn check_sp_global_reader_role_with_pim(
                 );
             }
             debug!("{:FL$}Response text error: {:?}", "Prerequisites", err);
-            return Err(Error::CannotRetrieveServicePrincipalPIMEntraRoles);
+            return Err(Error::PrerequisiteTransport(Box::new(
+                Error::CannotRetrieveServicePrincipalPIMEntraRoles,
+            )));
         }
     };
 
@@ -259,16 +276,31 @@ async fn check_sp_global_reader_role_without_pim(
         .await
     {
         Err(err) => {
-            error!(
-                "{:FL$}Cannot retrieve Entra role assignments for service principal",
-                "Prerequisites"
-            );
+            if silent {
+                warn!(
+                    "{:FL$}Cannot retrieve Entra role assignments for service principal",
+                    "Prerequisites"
+                );
+            } else {
+                error!(
+                    "{:FL$}Cannot retrieve Entra role assignments for service principal",
+                    "Prerequisites"
+                );
+            }
             debug!("{:FL$}HTTP request error: {:?}", "Prerequisites", err);
-            return Err(Error::CannotRetrieveServicePrincipalEntraRoles);
+            return Err(Error::PrerequisiteTransport(Box::new(
+                Error::CannotRetrieveServicePrincipalEntraRoles,
+            )));
         }
         Ok(res) => res,
     };
     let res = handle_429(res, default_retry_after)?;
+    let res = handle_5xx(
+        res,
+        silent,
+        "Error parsing role assignments for service principal",
+        Error::CannotRetrieveServicePrincipalEntraRoles,
+    )?;
     let status = res.status();
     let response: String = match res.text().await {
         Ok(s) => s,
@@ -285,7 +317,9 @@ async fn check_sp_global_reader_role_without_pim(
                 );
             }
             debug!("{:FL$}Response text error: {:?}", "Prerequisites", err);
-            return Err(Error::CannotRetrieveServicePrincipalEntraRoles);
+            return Err(Error::PrerequisiteTransport(Box::new(
+                Error::CannotRetrieveServicePrincipalEntraRoles,
+            )));
         }
     };
 

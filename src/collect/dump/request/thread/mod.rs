@@ -3,9 +3,10 @@ use crate::collect::dump::concurrency::ConcurrencyController;
 use crate::collect::dump::orchestration::events::CoordinatorEvent;
 use crate::collect::dump::request::executor;
 use crate::collect::dump::request::{
-    BackoffGuard, RETRY_COUNT, RequestExecutionContext, compute_backoff_ms,
+    BackoffGuard, RETRY_COUNT, RequestExecutionContext, compute_backoff_ms, transport_accounting,
 };
 use crate::collect::dump::response::{DumpError, Response, ResponseContent, ResponseMsg};
+use crate::collect::dump::stop::StopReason;
 use crate::utils::stats::NetworkErrorKind;
 use crate::utils::url::{ApiCall, ForcedSingleTracker, Url};
 
@@ -57,16 +58,79 @@ impl RequestsThread {
             .unwrap_or_default()
     }
 
+    /// Skips this request when a stop was requested and reports whether it did.
+    ///
+    /// Only meaningful before the HTTP request is sent. The call is accounted
+    /// for with a single `RequestCompleted` and no new URL. On a deadline stop
+    /// each URL it carries (every sub-URL of a batch) is recorded as lost data;
+    /// on an operator stop nothing is recorded. Retry counters are untouched.
+    async fn skip_if_stopped(&self) -> bool {
+        let Some(reason) = self.context.stop.reason() else {
+            return false;
+        };
+        trace!(
+            "{:FL$}Skipping request [ID: {}] for url {:?}: stop requested ({reason:?})",
+            "RequestsThread", self.api_call.id, self.api_call.url.url
+        );
+        if reason == StopReason::Deadline {
+            let urls = if self.api_call.is_batch {
+                self.batch_sub_urls()
+            } else {
+                vec![self.api_call.url.clone()]
+            };
+            for url in urls {
+                self.send_to_response(ResponseMsg::LostData(
+                    Box::new(DumpError {
+                        folder: url.service_name.clone(),
+                        file: url.api.clone(),
+                        url: url.url.clone(),
+                        status: 0,
+                        code: String::from("DumpDeadline"),
+                        message: String::from("Not collected: maximum collection duration reached"),
+                        expected: false,
+                        forced_single_tracker: url.forced_single_tracker.clone(),
+                        full_response: None,
+                        post_data: None,
+                    }),
+                    self.api_call.id,
+                ))
+                .await;
+            }
+        }
+        self.send_to_update(CoordinatorEvent::RequestCompleted {
+            service: Arc::from(self.api_call.url.service_name.as_str()),
+            id: self.api_call.id,
+            new_urls: Vec::new(),
+            count: 1,
+        })
+        .await;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_retry(
         &self,
         urls: Vec<Url>,
         kind: NetworkErrorKind,
+        connect_failed: bool,
         attempt_timeout_secs: u64,
+        sent_epoch: u64,
+        report_congestion: bool,
+        sent_seq: u64,
     ) {
         // Backoff grows with the per-URL *network* retry count. A transport
         // failure does not touch `retry_number` (the real-error 4xx/5xx budget)
-        // — it has its own `network_retry_number`, and is bounded only by the
-        // per-bucket liveness ceiling, never a fixed count.
+        // — it has its own `network_retry_number`, and is bounded by the
+        // per-bucket liveness ceiling and, for single-request timeouts at a
+        // stable concurrency, by `networkRetryLimit`.
+        // Locality of a batch failure is judged at failure time, before the
+        // backoff: a call answered during the sleep says nothing about whether
+        // the link was alive when this batch failed.
+        let later_answered = self.api_call.is_batch
+            && self
+                .context
+                .concurrency_controller
+                .answered_after(&self.api_call.url.service_name, sent_seq);
         let prev_net_retry = urls.first().map(|u| u.network_retry_number).unwrap_or(0);
         let backoff_ms = compute_backoff_ms(prev_net_retry);
         let _backoff_guard = BackoffGuard::enter(); // dec BACKOFF_ACTIVE on drop
@@ -91,6 +155,43 @@ impl RequestsThread {
         self.context
             .stats
             .record_http_call_failure(&self.api_call.url.service_name);
+        // Congestion signal: one report per call that timed out or failed in
+        // another way at the transport layer (e.g. an h2 reset), with the
+        // distinct APIs it carried. A connection-establishment failure (refused or
+        // connect timeout) is an outage, not congestion, and is not reported;
+        // `transport_accounting` is the single source of that rule. A complete
+        // non-JSON success body proves the round trip worked (proxy page, captive
+        // portal), so it is not congestion either. A stop in progress makes
+        // failures expected (in-flight calls are being cut), so they are not
+        // reported.
+        let accounting = transport_accounting(kind, connect_failed, self.api_call.is_batch);
+        let mut counts_as_stable_failure = false;
+        if report_congestion && accounting.congestion && self.context.stop.reason().is_none() {
+            let mut apis: Vec<&str> = urls.iter().map(|u| u.api.as_str()).collect();
+            apis.sort_unstable();
+            apis.dedup();
+            self.context
+                .concurrency_controller
+                .report_transport_failure(&self.api_call.url.service_name, &apis, sent_epoch);
+            // Read after the report: the call whose report lowered the window
+            // was not sent at a stable concurrency. Only a single-request timeout
+            // that is not a connect failure counts toward the budget (see
+            // `transport_accounting`); other transport errors do not. A batch
+            // envelope failure never counts: it does not designate the faulty sub-URL (the
+            // batch-to-single fallback makes the budget apply to singles; while
+            // congestion-reduced that fallback is deferred to
+            // `CONGESTED_BATCH_FALLBACK_AFTER_NETWORK_ERRORS` network errors,
+            // unless a call of the service sent after the batch has been
+            // answered).
+            counts_as_stable_failure = accounting.stable_budget
+                && self
+                    .context
+                    .concurrency_controller
+                    .congestion_epoch(&self.api_call.url.service_name)
+                    == sent_epoch;
+        }
+        let network_retry_limit =
+            crate::utils::config::Config::network_retry_limit(&self.context.config);
         // Whether the failed call was a batch envelope: only batch-level
         // failures may degrade their sub-URLs to forced-single dispatch — a
         // single request that fails at the transport layer stays single.
@@ -114,6 +215,8 @@ impl RequestsThread {
         let max_timeout =
             crate::utils::config::Config::http_timeout_max_seconds(&self.context.config);
         let mut requeue: Vec<Url> = Vec::with_capacity(urls.len());
+        let mut kept_batched = 0usize;
+        let mut lifted_by_locality = 0usize;
         for mut url in urls {
             // Network-error count with the current failure included: it is the
             // value the liveness abandonment message reports and the one the
@@ -121,29 +224,66 @@ impl RequestsThread {
             let next_network_retry = url.network_retry_number + 1;
             // Single-request timeouts with the current failure included: the
             // abandonment message must count the timeout that just occurred.
-            let single_timeouts = if kind == NetworkErrorKind::Timeout && !failed_call_was_batch {
+            let single_timeouts = if accounting.timeout_strike {
                 url.timeout_strikes.saturating_add(1)
             } else {
                 url.timeout_strikes
             };
-            // Abandon (lost data, NetworkStalled) iff the bucket has written no
-            // data within the liveness ceiling despite retries; else re-queue.
-            if self
+            // Network failures at a stable concurrency, current one included.
+            let stable_failures =
+                url.stable_network_failures + usize::from(counts_as_stable_failure);
+            // Abandon (lost data) iff the bucket has written no data within the
+            // liveness ceiling despite retries (NetworkStalled), or the URL used up
+            // its budget of failures at a stable concurrency (NetworkRetryLimit);
+            // else re-queue. The liveness check comes first.
+            let abandonment = if self
                 .context
                 .stats
                 .liveness_should_abandon(&url.service_name, &url.api)
             {
-                warn!(
-                    "{:FL$}{}",
-                    "RequestsThread",
+                Some((
+                    "NetworkStalled",
                     diagnostics::network_stalled_line(
                         &url,
                         next_network_retry,
                         single_timeouts,
                         attempt_timeout_secs,
-                        self.api_call.id
-                    )
-                );
+                        self.api_call.id,
+                    ),
+                    format!(
+                        "Endpoint {:?} ({}) kept failing at the transport layer with no successful data write within the liveness ceiling; abandoned so the run can terminate ({} network retries, {} single-request timeouts, last attempt timeout {}s).",
+                        url.api,
+                        url.service_name,
+                        next_network_retry,
+                        single_timeouts,
+                        attempt_timeout_secs
+                    ),
+                ))
+            } else if network_retry_limit > 0 && stable_failures >= network_retry_limit {
+                Some((
+                    "NetworkRetryLimit",
+                    diagnostics::network_retry_limit_line(
+                        &url,
+                        stable_failures,
+                        next_network_retry,
+                        attempt_timeout_secs,
+                        self.api_call.id,
+                    ),
+                    format!(
+                        "Endpoint {:?} ({}) kept timing out at a stable concurrency; abandoned after {} such timeouts ({} network retries, {} single-request timeouts, last attempt timeout {}s).",
+                        url.api,
+                        url.service_name,
+                        stable_failures,
+                        next_network_retry,
+                        single_timeouts,
+                        attempt_timeout_secs
+                    ),
+                ))
+            } else {
+                None
+            };
+            if let Some((code, line, message)) = abandonment {
+                warn!("{:FL$}{}", "RequestsThread", line);
                 // Counter-NEUTRAL write (ResponseMsg::LostData): the single
                 // RequestCompleted below already accounts for this ApiCall's
                 // dispatched item, so an abandoned sub-URL must not emit its own
@@ -154,15 +294,8 @@ impl RequestsThread {
                         file: url.api.clone(),
                         url: url.url.clone(),
                         status: 0,
-                        code: String::from("NetworkStalled"),
-                        message: format!(
-                            "Endpoint {:?} ({}) kept failing at the transport layer with no successful data write within the liveness ceiling; abandoned so the run can terminate ({} network retries, {} single-request timeouts, last attempt timeout {}s).",
-                            url.api,
-                            url.service_name,
-                            next_network_retry,
-                            single_timeouts,
-                            attempt_timeout_secs
-                        ),
+                        code: String::from(code),
+                        message,
                         expected: false,
                         forced_single_tracker: url.forced_single_tracker.clone(),
                         full_response: None,
@@ -177,10 +310,12 @@ impl RequestsThread {
             // and only now may the forced-single flip happen — an abandoned URL
             // records neither.
             url.network_retry_number = next_network_retry;
-            // Timeout escalation: a single request that timed out gets a longer
-            // budget on its next attempt. Batch-envelope timeouts never count (they
+            url.stable_network_failures = stable_failures;
+            // Timeout escalation: a single request that timed out while waiting for
+            // the response (not a connect failure) gets a longer timeout on its
+            // next attempt. Batch-envelope timeouts never count (they
             // do not say which sub-request is slow).
-            if kind == NetworkErrorKind::Timeout && !failed_call_was_batch {
+            if accounting.timeout_strike {
                 url.timeout_strikes = single_timeouts;
                 debug!(
                     "{:FL$}{}",
@@ -210,22 +345,58 @@ impl RequestsThread {
             // never be re-batched. The flip happens exactly once per URL (the
             // flag guard) and creates the shared outcome tracker that the
             // success/loss chokepoints close.
-            if failed_call_was_batch
-                && !url.force_single
+            // While the service window is congestion-reduced the threshold is
+            // raised to `CONGESTED_BATCH_FALLBACK_AFTER_NETWORK_ERRORS`: the
+            // fallback multiplies requests, but is only deferred, never
+            // suppressed, so a failing sub-URL still reaches the single budget.
+            // The deferral applies only while no call sent after this batch
+            // has been answered: a saturated link queues later calls behind
+            // the failed one, whereas an answered later call shows the
+            // failure is local to the batch.
+            // A connection that could not be established designates no
+            // sub-request: it never degrades a batch, but it still counts in
+            // `network_retry_number`, which drives the backoff.
+            let batch_failure = failed_call_was_batch && !url.force_single && !connect_failed;
+            if batch_failure
                 && next_network_retry >= super::BATCH_SINGLE_FALLBACK_AFTER_NETWORK_ERRORS
             {
-                url.force_single = true;
-                url.forced_single_tracker = Some(Arc::new(ForcedSingleTracker::new()));
-                self.context
-                    .stats
-                    .record_batch_single_fallback(&url.service_name, &url.api);
-                warn!(
-                    "{:FL$}{}",
-                    "RequestsThread",
-                    diagnostics::degrade_line(&url, next_network_retry, self.api_call.id)
-                );
+                let congested = self
+                    .context
+                    .concurrency_controller
+                    .congestion_reduced(&url.service_name);
+                let deferrable = congested
+                    && next_network_retry < super::CONGESTED_BATCH_FALLBACK_AFTER_NETWORK_ERRORS;
+                if deferrable && !later_answered {
+                    kept_batched += 1;
+                } else {
+                    if deferrable {
+                        lifted_by_locality += 1;
+                    }
+                    url.force_single = true;
+                    url.forced_single_tracker = Some(Arc::new(ForcedSingleTracker::new()));
+                    self.context
+                        .stats
+                        .record_batch_single_fallback(&url.service_name, &url.api);
+                    warn!(
+                        "{:FL$}{}",
+                        "RequestsThread",
+                        diagnostics::degrade_line(&url, next_network_retry, self.api_call.id)
+                    );
+                }
             }
             requeue.push(url);
+        }
+        if lifted_by_locality > 0 {
+            debug!(
+                "{:FL$}Batch fallback not deferred for service {:?}: a later call was answered (call {})",
+                "RequestsThread", self.api_call.url.service_name, self.api_call.id
+            );
+        }
+        if kept_batched > 0 {
+            debug!(
+                "{:FL$}Batch fallback deferred for {} sub-URL(s) of service {:?}: congestion-reduced (call {})",
+                "RequestsThread", kept_batched, self.api_call.url.service_name, self.api_call.id
+            );
         }
         self.send_to_update(CoordinatorEvent::RequestCompleted {
             service: Arc::from(self.api_call.url.service_name.as_str()),
@@ -283,7 +454,8 @@ impl RequestsThread {
     ///
     /// The flow is:
     /// 1. Acquire concurrency slot (via `SlotGuard`).
-    /// 2. Wait out any rate-limit cooldown **while holding the slot**.
+    /// 2. Open the liveness activity span of the call's buckets, then wait out
+    ///    any rate-limit cooldown **while holding the slot**.
     /// 3. Acquire and validate the authentication token.
     /// 4. Execute the request (single or batch).
     /// 5. Update concurrency metrics based on the result.
@@ -306,6 +478,12 @@ impl RequestsThread {
             .concurrency_controller
             .acquire_slot(&self.api_call.url.service_name)
             .await;
+        // Epoch in which this call is sent: a transport failure only counts
+        // towards the congestion of the epoch it was sent in.
+        let sent_epoch = self
+            .context
+            .concurrency_controller
+            .congestion_epoch(&self.api_call.url.service_name);
 
         // Use SlotGuard to ensure the concurrency slot is released regardless of
         // how the function exits — including if this task is dropped mid-cooldown.
@@ -313,6 +491,12 @@ impl RequestsThread {
             controller: Arc::clone(&self.context.concurrency_controller),
             service: self.api_call.url.service_name.clone(),
         };
+
+        // A stop requested while this worker was parked on the slot: do not
+        // send. Checked after the guard exists so the slot is released on return.
+        if self.skip_if_stopped().await {
+            return;
+        }
 
         // Wait out any 429 cooldown while holding the slot (see the method's
         // doc and the order rationale above). The wait also honours the
@@ -332,10 +516,25 @@ impl RequestsThread {
             }
             None => vec![self.api_call.url.api.as_str()],
         };
-        self.context
-            .ratelimit_manager
-            .wait_if_needed(&self.api_call.url.service_name, &bucket_apis)
-            .await;
+        // Held until `process()` returns: the cooldown wait, the send and the
+        // retry decision all count toward the liveness ceiling of these buckets.
+        let _liveness = self
+            .context
+            .stats
+            .liveness_activity(&self.api_call.url.service_name, &bucket_apis);
+        // A stop interrupts the cooldown wait (cancel-safe: the wait only holds
+        // an RAII backoff gauge guard); the check below then skips the send.
+        tokio::select! {
+            () = self
+                .context
+                .ratelimit_manager
+                .wait_if_needed(&self.api_call.url.service_name, &bucket_apis) => {}
+            () = self.context.stop.stopped() => {}
+        }
+        // Re-check before sending: a stop may have arrived during the wait.
+        if self.skip_if_stopped().await {
+            return;
+        }
         trace!(
             "{:FL$}Rate limit wait finished for request [ID: {}]",
             "RequestsThread", self.api_call.id
@@ -367,8 +566,8 @@ impl RequestsThread {
 
         // Resolve the HTTP timeout once for this request: the per-service
         // timeout, raised to the timeout the schema declares for the request's
-        // API (a batch envelope takes the largest among its sub-URLs), then
-        // escalated for a single request whose URL already timed out as a
+        // API (a batch envelope gets the service timeout: no batched URL
+        // declares one), then escalated for a single request whose URL already timed out as a
         // single request. A batch envelope is never escalated.
         // Applied only when it differs from the client default.
         let svc_timeout = crate::utils::config::Config::http_timeout_seconds_for(
@@ -407,6 +606,10 @@ impl RequestsThread {
             None
         };
 
+        let sent_seq = self
+            .context
+            .concurrency_controller
+            .next_send_seq(&self.api_call.url.service_name);
         match self.api_call.is_batch {
             false => {
                 trace!(
@@ -482,12 +685,22 @@ impl RequestsThread {
                             self.finalize_retry(
                                 vec![self.api_call.url.clone()],
                                 kind,
+                                err.is_connect(),
                                 effective_timeout,
+                                sent_epoch,
+                                true,
+                                sent_seq,
                             )
                             .await;
                         }
                     }
                     Ok(res) => {
+                        self.context
+                            .concurrency_controller
+                            .note_answered(&self.api_call.url.service_name, sent_seq);
+                        self.context
+                            .stats
+                            .record_body_bytes(&self.api_call.url.service_name, res.body_len);
                         // Per-API + service HTTP latency (single call: the URL maps
                         // to exactly one API). Recorded for every completed response
                         // regardless of status — latency is a transport property;
@@ -521,7 +734,11 @@ impl RequestsThread {
                                 self.finalize_retry(
                                     vec![self.api_call.url.clone()],
                                     NetworkErrorKind::Other,
+                                    false,
                                     effective_timeout,
+                                    sent_epoch,
+                                    false,
+                                    sent_seq,
                                 )
                                 .await;
                                 return;
@@ -650,10 +867,24 @@ impl RequestsThread {
                         self.context
                             .stats
                             .record_network_error_kind(&self.api_call.url.service_name, kind);
-                        self.finalize_retry(self.batch_sub_urls(), kind, effective_timeout)
-                            .await;
+                        self.finalize_retry(
+                            self.batch_sub_urls(),
+                            kind,
+                            err.is_connect(),
+                            effective_timeout,
+                            sent_epoch,
+                            true,
+                            sent_seq,
+                        )
+                        .await;
                     }
                     Ok(res) => {
+                        self.context
+                            .concurrency_controller
+                            .note_answered(&self.api_call.url.service_name, sent_seq);
+                        self.context
+                            .stats
+                            .record_body_bytes(&self.api_call.url.service_name, res.body_len);
                         // Service-level HTTP latency only: a batch envelope carries
                         // one round-trip for up to 20 sub-URLs, so the latency cannot
                         // be attributed to a single API. The envelope status feeds
@@ -687,7 +918,11 @@ impl RequestsThread {
                                 self.finalize_retry(
                                     self.batch_sub_urls(),
                                     NetworkErrorKind::Other,
+                                    false,
                                     effective_timeout,
+                                    sent_epoch,
+                                    false,
+                                    sent_seq,
                                 )
                                 .await;
                                 return;

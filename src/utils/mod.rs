@@ -8,6 +8,7 @@ pub mod metadata;
 pub mod mutex;
 pub mod schema;
 pub mod stats;
+pub mod stdin_read;
 pub mod sysmem;
 pub mod ui;
 pub mod url;

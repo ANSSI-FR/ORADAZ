@@ -56,6 +56,7 @@ fn create_test_url() -> OradazUrl {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -140,6 +141,7 @@ fn make_request_thread(
             ),
             stats,
             config: Arc::new(config),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     )

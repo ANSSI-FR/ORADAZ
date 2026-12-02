@@ -1,6 +1,6 @@
 //! Renderer for `oradaz inspect hints` — the remediation digest.
 //!
-//! Aggregates four categories with distinct severity / cause:
+//! Aggregates five categories with distinct severity / cause:
 //!
 //! 1. **FATAL** — what blocked part of the collection: a broken archive,
 //!    authentication failures, services disabled by a failed prerequisite.
@@ -12,7 +12,9 @@
 //!    run. Pulled from `stats.apis[]` (transient — successful after retries)
 //!    *and* from `errors.json` entries with status 429 (rare — rate-limit
 //!    budget exhausted).
-//! 4. **EXPECTED ERRORS** — schema-declared benign entries, summarised by
+//! 4. **NETWORK** — services whose concurrency window was halved by transport
+//!    timeouts without throttling (`metadata.congestion_decreases_by_service`).
+//! 5. **EXPECTED ERRORS** — schema-declared benign entries, summarised by
 //!    default and listed individually with `--include-expected`.
 
 use super::{
@@ -56,7 +58,12 @@ pub fn print_remediation_section(
         .collect();
     let throttling = collect_throttling(source, &groups, service_filter);
 
-    let any_actionable = !fatals.is_empty() || !unexpected.is_empty() || !throttling.is_empty();
+    let congestion = collect_network_congestion(source, service_filter);
+
+    let any_actionable = !fatals.is_empty()
+        || !unexpected.is_empty()
+        || !throttling.is_empty()
+        || !congestion.is_empty();
     if !any_actionable && expected.is_empty() {
         out.push(format!(
             "  {}",
@@ -89,6 +96,14 @@ pub fn print_remediation_section(
             &mut first_block,
             "THROTTLING  (transient — succeeded after retries)",
             &throttling,
+        );
+    }
+    if !congestion.is_empty() {
+        emit_block(
+            out,
+            &mut first_block,
+            "NETWORK  (collection slowed)",
+            &congestion,
         );
     }
     emit_expected_block(out, &mut first_block, &expected, include_expected);
@@ -352,6 +367,42 @@ fn collect_throttling(
         }
     }
 
+    items
+}
+
+/// One item per service whose window was halved by transport failures.
+fn collect_network_congestion(source: &LogSource, service_filter: Option<&str>) -> Vec<Item> {
+    let Some(map) = source
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("congestion_decreases_by_service"))
+        .and_then(|v| v.as_object())
+    else {
+        return Vec::new();
+    };
+    let mut items: Vec<Item> = Vec::new();
+    for (svc, count) in map {
+        let n = count.as_u64().unwrap_or(0);
+        if n == 0 || service_filter.is_some_and(|f| f != svc) {
+            continue;
+        }
+        items.push(Item {
+            severity: Severity::Warning,
+            headline: format!(
+                "{svc}{sep}slow network: concurrency reduced {n}× after transport timeouts",
+                sep = mid_sep()
+            ),
+            explanation: "Requests timed out without throttling, so oradaz lowered its \
+                          concurrency; the collection continued but took longer."
+                .to_string(),
+            details: Vec::new(),
+            action: format!(
+                "Run the collection from a host with a better network path to Microsoft, or \
+                 try `forceHttp1`. Lowering `concurrencyMaxWindow` for `{svc}` avoids the \
+                 initial collapse."
+            ),
+        });
+    }
     items
 }
 

@@ -43,6 +43,8 @@ pub struct ExecutionResult {
     /// so it is deliberately inside the span. Recorded into per-service / per-API
     /// stats for slow-endpoint identification.
     pub elapsed_ms: u64,
+    /// Length in bytes of the raw response body, as received.
+    pub body_len: u64,
 }
 
 /// Services whose negotiated HTTP version has already been logged.
@@ -222,6 +224,7 @@ async fn handle_response(
     let bytes = res.bytes().await.map_err(ExecutorError::Request)?;
     // Latency covers send→body so large-page download time is included.
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let body_len = bytes.len() as u64;
 
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(content) => Ok(ExecutionResult {
@@ -231,6 +234,7 @@ async fn handle_response(
             content_type,
             body_excerpt: None,
             elapsed_ms,
+            body_len,
         }),
         Err(_) => Ok(ExecutionResult {
             status,
@@ -239,6 +243,7 @@ async fn handle_response(
             content_type,
             body_excerpt: Some(bounded_excerpt(&bytes)),
             elapsed_ms,
+            body_len,
         }),
     }
 }

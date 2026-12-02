@@ -14,13 +14,14 @@ use oradaz::collect::auth::AuthError;
 use oradaz::collect::auth::tokens::{Token, TokenState};
 use oradaz::collect::dump::concurrency::ConcurrencyController;
 use oradaz::collect::dump::conditions::ConditionChecker;
-use oradaz::collect::dump::orchestration::coordinator::coordinate;
+use oradaz::collect::dump::orchestration::coordinator::{MAX_PREREQ_THROTTLE_RETRIES, coordinate};
 use oradaz::collect::dump::orchestration::events::{CoordinatorEvent, PrereqOutcome, ProcessError};
 use oradaz::collect::dump::orchestration::prereq_task::token_refresh_task;
 use oradaz::collect::dump::ratelimit::RateLimitManager;
 use oradaz::collect::dump::request::RequestMsg;
 use oradaz::collect::dump::response::ResponseMsg;
-use oradaz::collect::dump::{Dumper, StdinPrompt};
+use oradaz::collect::dump::stop::StopSignal;
+use oradaz::collect::dump::{Dumper, InteractivePrompt, StdinPrompt};
 use oradaz::utils::client::OradazClient;
 use oradaz::utils::schema::Schema;
 use oradaz::utils::url::Url as OradazUrl;
@@ -68,6 +69,7 @@ fn make_url(service: &str, api: &str, url: &str) -> OradazUrl {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -135,6 +137,7 @@ async fn make_dumper(temp_dir: &TempDir) -> (Dumper, mpsc::Sender<CoordinatorEve
         stats,
         subscription_ids: Vec::new(),
         logs_date_filter_and: None,
+        stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
     };
 
     (dumper, event_tx)
@@ -1208,9 +1211,16 @@ async fn dispatch_requests_skips_paused_services_and_dispatches_the_rest() {
     let mut paused: HashSet<Arc<str>> = HashSet::new();
     paused.insert(Arc::from("graph"));
 
-    dispatch_requests(&mut dumper, &req_tx, &res_tx, &progress_state, &paused)
-        .await
-        .expect("dispatch must not fail");
+    dispatch_requests(
+        &mut dumper,
+        &req_tx,
+        &res_tx,
+        &progress_state,
+        &paused,
+        &StopSignal::new(),
+    )
+    .await
+    .expect("dispatch must not fail");
 
     // The paused service keeps its URLs queued; the other service drained.
     let graph_remaining = dumper
@@ -1277,9 +1287,16 @@ async fn dispatch_requests_forced_single_retry_limit_and_dispatch_count() {
         .insert(Arc::from("graph"), vec![forced(5, &exhausted)]);
     let (req_tx, mut req_rx) = mpsc::channel::<RequestMsg>(64);
     let (res_tx, mut res_rx) = mpsc::channel::<ResponseMsg>(64);
-    dispatch_requests(&mut dumper, &req_tx, &res_tx, &progress_state, &paused)
-        .await
-        .expect("dispatch must not fail");
+    dispatch_requests(
+        &mut dumper,
+        &req_tx,
+        &res_tx,
+        &progress_state,
+        &paused,
+        &StopSignal::new(),
+    )
+    .await
+    .expect("dispatch must not fail");
     match res_rx.try_recv() {
         Ok(ResponseMsg::DumpError(err, _)) => {
             assert_eq!(err.code, "UrlRetryLimit");
@@ -1302,9 +1319,16 @@ async fn dispatch_requests_forced_single_retry_limit_and_dispatch_count() {
     dumper
         .current_urls
         .insert(Arc::from("graph"), vec![forced(0, &pending)]);
-    dispatch_requests(&mut dumper, &req_tx, &res_tx, &progress_state, &paused)
-        .await
-        .expect("dispatch must not fail");
+    dispatch_requests(
+        &mut dumper,
+        &req_tx,
+        &res_tx,
+        &progress_state,
+        &paused,
+        &StopSignal::new(),
+    )
+    .await
+    .expect("dispatch must not fail");
     match req_rx.try_recv() {
         Ok(RequestMsg::ApiCall(call)) => assert!(!call.is_batch, "dispatched single"),
         _ => panic!("expected a dispatched ApiCall"),
@@ -1314,4 +1338,261 @@ async fn dispatch_requests_forced_single_retry_limit_and_dispatch_count() {
         1,
         "each dispatch of a forced URL is counted"
     );
+}
+
+/// Prompt that records every call, to prove no operator prompt is raised.
+struct CountingPrompt(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InteractivePrompt for CountingPrompt {
+    fn read_line(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<String>> + Send + '_>>
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async { Ok(String::new()) })
+    }
+}
+
+/// Network errors during a prerequisite re-check share the throttle budget:
+/// once it is exhausted the re-check is abandoned and dispatch resumes, with no
+/// operator prompt and no fatal error, even under application credentials.
+#[tokio::test]
+async fn prereq_transient_budget_exhausted_resumes_without_prompt() {
+    use std::sync::atomic::Ordering;
+
+    let temp_dir = TempDir::new().unwrap();
+    let (mut dumper, _event_tx) = make_dumper(&temp_dir).await;
+    dumper.config.use_application_credentials = Some(true);
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    dumper.prompt = Arc::new(CountingPrompt(Arc::clone(&prompt_calls)));
+    // One request in flight keeps the loop alive until Terminate.
+    dumper.current_counter.store(1, Ordering::Relaxed);
+
+    let (req_tx, _req_rx) = mpsc::channel::<RequestMsg>(8192);
+    let (res_tx, _res_rx) = mpsc::channel::<ResponseMsg>(8192);
+    let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorEvent>(8192);
+
+    let coord_tx_clone = coord_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        for _ in 0..=MAX_PREREQ_THROTTLE_RETRIES {
+            let _ = coord_tx_clone
+                .send(CoordinatorEvent::PrereqResult(
+                    Arc::from("graph"),
+                    PrereqOutcome::Transient("simulated network error".to_string()),
+                ))
+                .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Terminate aborts the pending re-check wake-up timers instead of
+        // waiting for them; a fatal prerequisite error would have ended the
+        // loop with `Err` before this point.
+        let _ = coord_tx_clone.send(CoordinatorEvent::Terminate).await;
+    });
+
+    let paused = Arc::new(AtomicUsize::new(0));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        coordinate(&mut dumper, coord_rx, req_tx, res_tx, coord_tx, paused),
+    )
+    .await
+    .expect("coordinator must not hang");
+
+    assert!(
+        result.is_ok(),
+        "transient prerequisite errors must never abort the run: {result:?}"
+    );
+    assert_eq!(
+        prompt_calls.load(Ordering::Relaxed),
+        0,
+        "no operator prompt"
+    );
+    assert_eq!(dumper.prerequisites_errors_number, 0);
+}
+
+/// Fills the request channel so the dispatcher cannot send any `ApiCall`: the
+/// URLs stay in the pool, as for a service whose dispatch is blocked.
+fn fill_request_channel(req_tx: &mpsc::Sender<RequestMsg>) {
+    req_tx
+        .try_send(RequestMsg::Terminate)
+        .expect("request channel must accept its first message");
+}
+
+/// Plays the response module for synthetic dispatch errors: every
+/// `DumpError` is recorded and completed with the `RequestCompleted` the real
+/// error thread emits. Returns the codes seen, once the sender side closes.
+fn spawn_error_completer(
+    mut res_rx: mpsc::Receiver<ResponseMsg>,
+    coord_tx: mpsc::Sender<CoordinatorEvent>,
+) -> tokio::task::JoinHandle<Vec<String>> {
+    tokio::spawn(async move {
+        let mut codes = Vec::new();
+        while let Some(msg) = res_rx.recv().await {
+            if let ResponseMsg::DumpError(err, id) = msg {
+                codes.push(err.code.clone());
+                let _ = coord_tx
+                    .send(CoordinatorEvent::RequestCompleted {
+                        service: Arc::from(err.folder.as_str()),
+                        id,
+                        new_urls: vec![],
+                        count: 1,
+                    })
+                    .await;
+            }
+        }
+        codes
+    })
+}
+
+/// A reached deadline converts the whole pool into `DumpDeadline` losses and the
+/// coordinator ends with its normal completion (`Ok(true)`), not a cancellation.
+#[tokio::test(start_paused = true)]
+async fn deadline_converts_pool_to_lost_data_and_completes() {
+    let temp_dir = TempDir::new().unwrap();
+    let (mut dumper, _event_tx) = make_dumper(&temp_dir).await;
+    dumper.config.max_dump_duration_secs = Some(1);
+    for i in 0..5 {
+        dumper
+            .current_urls
+            .entry(Arc::from("other"))
+            .or_default()
+            .push(make_url(
+                "other",
+                "api",
+                &format!("https://example.test/{i}"),
+            ));
+    }
+
+    let (req_tx, _req_rx) = mpsc::channel::<RequestMsg>(1);
+    fill_request_channel(&req_tx);
+    let (res_tx, res_rx) = mpsc::channel::<ResponseMsg>(8192);
+    let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorEvent>(8192);
+    let completer = spawn_error_completer(res_rx, coord_tx.clone());
+
+    let paused = Arc::new(AtomicUsize::new(0));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        coordinate(&mut dumper, coord_rx, req_tx, res_tx, coord_tx, paused),
+    )
+    .await
+    .expect("coordinator must end shortly after the deadline");
+
+    assert!(
+        matches!(result, Ok(true)),
+        "a deadline is a normal completion: {result:?}"
+    );
+    let remaining: usize = dumper.current_urls.iter().map(|r| r.value().len()).sum();
+    assert_eq!(remaining, 0, "the pool must be emptied");
+    let codes = completer.await.unwrap();
+    assert_eq!(codes, vec!["DumpDeadline".to_string(); 5]);
+}
+
+/// A deadline reached while a service is paused for a prerequisite re-check
+/// still converts that service's URLs and terminates.
+#[tokio::test(start_paused = true)]
+async fn deadline_terminates_while_service_paused() {
+    let temp_dir = TempDir::new().unwrap();
+    let (mut dumper, _event_tx) = make_dumper(&temp_dir).await;
+    dumper.config.max_dump_duration_secs = Some(1);
+    // The prerequisite re-check goes through a proxy that accepts the connection
+    // and never answers, so the service stays paused until the deadline.
+    let silent_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    dumper.config.proxy = Some(oradaz::utils::config::ProxyConfig {
+        url: format!("http://{}", silent_proxy.local_addr().unwrap()),
+        username: None,
+        password: None,
+    });
+    dumper.oradaz_client = OradazClient::new(&dumper.config).unwrap();
+    let mut token = make_token();
+    token.service = "resources".to_string();
+    // Unsigned JWT whose `scp` claim is `user_impersonation`: the scope check
+    // passes and the re-check proceeds to its (never answered) HTTP call.
+    token.access_token = "e30.eyJzY3AiOiJ1c2VyX2ltcGVyc29uYXRpb24ifQ.sig".to_string();
+    dumper
+        .tokens
+        .insert(Arc::from("resources"), Arc::new(TokenState::new(token)));
+    for i in 0..5 {
+        dumper
+            .current_urls
+            .entry(Arc::from("resources"))
+            .or_default()
+            .push(make_url(
+                "resources",
+                "subs",
+                &format!("https://management.azure.com/subscriptions/{i}"),
+            ));
+    }
+
+    let (req_tx, _req_rx) = mpsc::channel::<RequestMsg>(1);
+    fill_request_channel(&req_tx);
+    let (res_tx, res_rx) = mpsc::channel::<ResponseMsg>(8192);
+    let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorEvent>(8192);
+    let completer = spawn_error_completer(res_rx, coord_tx.clone());
+
+    // Pauses `resources` (prereq_in_flight) and re-queues one more URL.
+    let trigger = coord_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = trigger
+            .send(CoordinatorEvent::NewError(
+                Arc::from("resources"),
+                ProcessError::PotentialPrerequisiteError(Box::new(make_url(
+                    "resources",
+                    "subs",
+                    "https://management.azure.com/subscriptions/requeued",
+                ))),
+            ))
+            .await;
+    });
+
+    let paused = Arc::new(AtomicUsize::new(0));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        coordinate(&mut dumper, coord_rx, req_tx, res_tx, coord_tx, paused),
+    )
+    .await
+    .expect("deadline must end the run even while a service is paused");
+
+    assert!(matches!(result, Ok(true)), "{result:?}");
+    let codes = completer.await.unwrap();
+    assert_eq!(codes, vec!["DumpDeadline".to_string(); 6]);
+}
+
+/// Aborting a prompt task (as the deadline does) releases its pause counter,
+/// so the coordinator is no longer held in the paused state.
+#[tokio::test]
+async fn aborting_prompt_task_releases_pause() {
+    use oradaz::collect::dump::orchestration::prereq_task::prompt_and_resume_task;
+    use std::sync::atomic::Ordering;
+
+    struct NeverAnswers;
+    impl InteractivePrompt for NeverAnswers {
+        fn read_line(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<String>> + Send + '_>>
+        {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let paused = Arc::new(AtomicUsize::new(0));
+    let (tx, _rx) = mpsc::channel::<CoordinatorEvent>(8);
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(prompt_and_resume_task(
+        Arc::from("graph"),
+        "boom".to_string(),
+        tx,
+        Arc::clone(&paused),
+        Arc::new(NeverAnswers),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(paused.load(Ordering::Relaxed), 1, "prompt holds the pause");
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    assert_eq!(paused.load(Ordering::Relaxed), 0, "abort must release it");
+    assert!(
+        oradaz::utils::stdin_read::operator_read_abandoned(),
+        "an interrupted read must be reported so the process can exit"
+    );
+    oradaz::utils::stdin_read::reset_operator_read();
 }

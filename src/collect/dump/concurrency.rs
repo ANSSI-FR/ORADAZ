@@ -1,10 +1,11 @@
 use crate::FL;
+use crate::utils::mutex::lock_force;
 
 use dashmap::DashMap;
-use log::{debug, trace};
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use log::{debug, trace, warn};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -17,6 +18,20 @@ use tokio::time::Instant;
 /// single halving, which preserves throughput on bursty throttlers (notably ARM,
 /// where high concurrency is benchmark-proven beneficial).
 const AIMD_DECREASE_GUARD_MS: u64 = 1000;
+
+/// Number of transport failures, sent in one congestion epoch, from which the
+/// window may be halved (provided no API is common to all of them).
+const CONGESTION_MIN_FAILURES: usize = 3;
+
+/// Transport-failure bookkeeping of one congestion epoch.
+struct CongestionState {
+    /// Incremented by each transport-driven window decrease.
+    epoch: u64,
+    /// Failures of calls sent in the current epoch.
+    failures: usize,
+    /// Intersection of the API sets of those failures; `None` before the first.
+    common_apis: Option<HashSet<String>>,
+}
 
 /// Tracks concurrency state for a specific service.
 struct ServiceWindow {
@@ -40,15 +55,16 @@ struct ServiceWindow {
     /// coalesce a burst of concurrent 429s into a single halving — see
     /// [`AIMD_DECREASE_GUARD_MS`].
     last_decrease_ms: AtomicU64,
-    /// Lowest `current_window` ever reached via a 429 halving (the AIMD *floor*).
+    /// Lowest `current_window` ever reached by a halving, whatever its cause
+    /// (429 or transport failures; the AIMD *floor*).
     /// Observability only. Initialised to `max_window` (the ceiling) regardless of
     /// start mode, so "floor < max" unambiguously means "was actually reduced" —
     /// otherwise a slow-start service (which *starts* at `min_window`) would report
     /// a floor of `min` it never collapsed to. Pairs with `decrease_count` (0 =
     /// never reduced).
     min_window_reached: AtomicUsize,
-    /// Number of effective AIMD halvings (window actually reduced) for this
-    /// service. With `min_window_reached` it tells a one-off dip from a window
+    /// Number of effective 429-driven AIMD halvings (window actually reduced)
+    /// for this service. With `min_window_reached` it tells a one-off dip from a window
     /// hammered to the floor in repeated bursts. Observability only.
     decrease_count: AtomicU64,
     /// Number of additive AIMD increases (window actually ramped up by 1) for
@@ -58,7 +74,7 @@ struct ServiceWindow {
     /// stuck). Observability only.
     increase_count: AtomicU64,
     /// Millis since `created_at` at which the window most recently *entered* its
-    /// floor (`min_window`) via a 429 halving; `0` when not currently at the
+    /// floor (`min_window`) via a halving (429 or transport failures); `0` when not currently at the
     /// collapsed floor. Used to accumulate `time_at_floor_nanos` across
     /// floor-enter/leave transitions. A slow-start window that merely *starts* at
     /// `min` is NOT counted (only a real collapse sets this), mirroring
@@ -84,6 +100,19 @@ struct ServiceWindow {
     /// Total nanoseconds workers spent parked at the ceiling (same gate as
     /// `slot_wait_events`). Magnitude companion to the event count.
     slot_wait_nanos: AtomicU64,
+    /// Transport-failure epoch state; see `report_transport_failure`.
+    congestion: Mutex<CongestionState>,
+    /// Number of transport-driven window halvings for this service.
+    congestion_decrease_count: AtomicU64,
+    /// Set by a transport-driven halving, cleared when `report_success` brings
+    /// the window back to `max_window`.
+    congestion_reduced: AtomicBool,
+    /// Set once the operator warning for a transport-driven halving was emitted.
+    congestion_warned: AtomicBool,
+    /// Last send sequence number handed out for this service.
+    send_seq: AtomicU64,
+    /// Highest send sequence number whose call received an HTTP response.
+    max_answered_seq: AtomicU64,
 }
 
 impl ServiceWindow {
@@ -115,6 +144,27 @@ impl ServiceWindow {
             time_at_floor_nanos: AtomicU64::new(0),
             slot_wait_events: AtomicU64::new(0),
             slot_wait_nanos: AtomicU64::new(0),
+            congestion: Mutex::new(CongestionState {
+                epoch: 0,
+                failures: 0,
+                common_apis: None,
+            }),
+            congestion_decrease_count: AtomicU64::new(0),
+            congestion_reduced: AtomicBool::new(false),
+            congestion_warned: AtomicBool::new(false),
+            send_seq: AtomicU64::new(0),
+            max_answered_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Emits the one-time operator warning for a transport-driven halving to
+    /// `new_window`; later halvings of the same service stay silent.
+    fn warn_congestion_once(&self, service: &str, new_window: usize) {
+        if !self.congestion_warned.swap(true, Ordering::Relaxed) {
+            warn!(
+                "{:FL$}Slow network to {:?}: requests time out without throttling — concurrency reduced to {} (collection continues, it may take longer)",
+                "ConcurrencyController", service, new_window
+            );
         }
     }
 }
@@ -220,15 +270,18 @@ impl ConcurrencyController {
 
         // Dynamic window limit per service.
         //
-        // `release_slot` wakes waiters with `notify_waiters()`, which — unlike
-        // `notify_one()` — does NOT bank a permit for a later `notified().await`.
-        // A naive "check, then await" loop could therefore lose a release that
-        // fires between the check and the park and, once the last in-flight request
-        // has drained, stay parked forever. We avoid that by registering on the
-        // notifier (via `enable()`) BEFORE the *final* window check whenever the
-        // window looks full: any `notify_waiters()` fired after `enable()` is
-        // delivered to the pending `.await`, and one fired just before it is caught
-        // by the re-check. The uncontended fast path never touches the notifier.
+        // Wakeups are one per event: `release_slot` and a window increase each call
+        // `notify_one()`, which wakes a single parked waiter, or stores one permit
+        // when nobody is parked yet. A woken waiter that loses the race for the slot
+        // simply parks again. A waiter registers on the notifier (via `enable()`)
+        // BEFORE its final window check whenever the window looks full, so a wakeup
+        // fired between the check and the park is either delivered to the pending
+        // `.await` or caught by the re-check. If a `Notified` that already received
+        // a `notify_one` is dropped before being consumed (task cancelled, or
+        // re-check succeeded), tokio forwards the wakeup to the next waiter
+        // (`Notified::drop` -> `drop_notified`), so a freed slot is never stranded.
+        // The uncontended fast path never touches the notifier.
+        let mut parked_before = false;
         loop {
             // Fast path: try to claim a slot without touching the notifier.
             // A failed CAS means another task claimed it first — retry immediately.
@@ -276,10 +329,18 @@ impl ConcurrencyController {
             // (post-429) is throttle-bound, not cap-bound, and must not pollute the
             // M1 "is the ceiling binding?" signal. See `slot_wait_events`.
             let at_ceiling = current >= window.max_window;
-            trace!(
-                "{:FL$}Slot parking for service {:?} (window full: {}/{}, ceiling={})",
-                "ConcurrencyController", service, in_flight, current, at_ceiling
-            );
+            if parked_before {
+                trace!(
+                    "{:FL$}Slot re-park for service {:?} (window full: {}/{}, ceiling={})",
+                    "ConcurrencyController", service, in_flight, current, at_ceiling
+                );
+            } else {
+                trace!(
+                    "{:FL$}Slot parking for service {:?} (window full: {}/{}, ceiling={})",
+                    "ConcurrencyController", service, in_flight, current, at_ceiling
+                );
+                parked_before = true;
+            }
             if at_ceiling {
                 window.slot_wait_events.fetch_add(1, Ordering::Relaxed);
                 let park_start = Instant::now();
@@ -304,16 +365,13 @@ impl ConcurrencyController {
                 service,
                 prev.saturating_sub(1)
             );
-            // Wake every waiter *for this service* (not just one): the freed slot
-            // may be claimable by only some of them, and `notify_waiters` banks no
-            // permit. Each service has its own notifier, so this wake reaches only
-            // tasks waiting on this service, not parked tasks of other services.
-            // `acquire_slot` registers its `Notified` via `enable()` before its
-            // final window check, so this wake cannot be lost despite not banking a
-            // permit. `notify_waiters` is synchronous (no await held across the
-            // DashMap shard lock). No window ⇒ no prior acquire ⇒ no waiter, so
-            // there is nothing to notify when absent.
-            window.slot_notifier.notify_waiters();
+            // Wake one waiter *for this service*: exactly one slot was freed. Each
+            // service has its own notifier, so parked tasks of other services are
+            // untouched. `notify_one` is synchronous (no await held across the
+            // DashMap shard lock) and stores a permit if no waiter is registered yet.
+            // No window ⇒ no prior acquire ⇒ no waiter, so there is nothing to
+            // notify when absent.
+            window.slot_notifier.notify_one();
         }
     }
 
@@ -346,6 +404,11 @@ impl ConcurrencyController {
                             // Observability: an effective additive increase (the
                             // symmetric companion to `decrease_count`).
                             window.increase_count.fetch_add(1, Ordering::Relaxed);
+                            if current + 1 >= window.max_window {
+                                window.congestion_reduced.store(false, Ordering::Relaxed);
+                            }
+                            // The window grew by one: a parked waiter can now claim it.
+                            window.slot_notifier.notify_one();
                             // If this increment left the collapsed floor, close the
                             // open floor segment. `swap(0)` reads-and-clears
                             // atomically, so a concurrent leaver gets 0 and skips —
@@ -480,6 +543,155 @@ impl ConcurrencyController {
         }
     }
 
+    /// Congestion epoch of `service`: incremented by each transport-driven window
+    /// decrease that actually lowers the window. A trigger at the floor leaves it
+    /// unchanged: the concurrency no longer moves, so later failures are at a
+    /// stable concurrency.
+    pub fn congestion_epoch(&self, service: &str) -> u64 {
+        self.service_windows
+            .get(service)
+            .map(|w| lock_force(&w.congestion).epoch)
+            .unwrap_or(0)
+    }
+
+    /// Reports a failed HTTP call (timeout or other transport error) sent at
+    /// `sent_epoch`. A connection-establishment failure (refused or timed out)
+    /// is an outage, not congestion, and is never reported; see
+    /// `transport_accounting`. `apis` is the set of APIs carried by the failed
+    /// call: one API for a single request, the deduplicated sub-request APIs for
+    /// a batch. Returns true when this report halved the window.
+    ///
+    /// Only failures of calls sent in the current epoch count. Once
+    /// [`CONGESTION_MIN_FAILURES`] of them have accumulated and no API is common
+    /// to all of them, the window is halved (floor `min_window`) and, if it
+    /// dropped, the epoch advances, so one congestion event yields one halving.
+    /// At the floor the failure state is reset without advancing the epoch. A
+    /// single slow endpoint, alone or mixed into batches, stays in every
+    /// failure's API set and never triggers a decrease. `report_429` is
+    /// independent of this path.
+    pub fn report_transport_failure(&self, service: &str, apis: &[&str], sent_epoch: u64) -> bool {
+        let Some(window) = self.service_windows.get(service) else {
+            return false;
+        };
+        let mut state = lock_force(&window.congestion);
+        if sent_epoch != state.epoch {
+            return false;
+        }
+        state.failures += 1;
+        let incoming: HashSet<&str> = apis.iter().copied().collect();
+        let common = match state.common_apis.take() {
+            None => incoming.iter().map(|a| (*a).to_string()).collect(),
+            Some(mut common) => {
+                common.retain(|a| incoming.contains(a.as_str()));
+                common
+            }
+        };
+        let triggered = state.failures >= CONGESTION_MIN_FAILURES && common.is_empty();
+        state.common_apis = Some(common);
+        if !triggered {
+            return false;
+        }
+
+        let failures = state.failures;
+        state.failures = 0;
+        state.common_apis = None;
+        window.success_count.store(0, Ordering::Relaxed);
+        let mut current = window.current_window.load(Ordering::Relaxed);
+        loop {
+            let new_window = (current / 2).max(window.min_window);
+            match window.current_window.compare_exchange(
+                current,
+                new_window,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if new_window < current {
+                        state.epoch += 1;
+                        window
+                            .min_window_reached
+                            .fetch_min(new_window, Ordering::Relaxed);
+                        window
+                            .congestion_decrease_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        if new_window == window.min_window {
+                            let now_ms = window.created_at.elapsed().as_millis() as u64;
+                            let _ = window.floor_since_ms.compare_exchange(
+                                0,
+                                now_ms.max(1),
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        window.warn_congestion_once(service, new_window);
+                        debug!(
+                            "{:FL$}AIMD window halved from {} to {} for service {:?} (transport failures: {} with no common API)",
+                            "ConcurrencyController", current, new_window, service, failures
+                        );
+                    }
+                    // A window already below max (e.g. at the floor after a 429)
+                    // is still congested when the transport signal fires.
+                    if new_window < window.max_window {
+                        window.congestion_reduced.store(true, Ordering::Relaxed);
+                    }
+                    return new_window < current;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// True while the window is below max because of transport-driven decreases.
+    pub fn congestion_reduced(&self, service: &str) -> bool {
+        self.service_windows.get(service).is_some_and(|w| {
+            w.congestion_reduced.load(Ordering::Relaxed)
+                && w.current_window.load(Ordering::Relaxed) < w.max_window
+        })
+    }
+
+    /// Hands out the next send sequence number (starting at 1) for a service.
+    /// Returns 0 for a service without a window.
+    pub fn next_send_seq(&self, service: &str) -> u64 {
+        self.service_windows
+            .get(service)
+            .map_or(0, |w| w.send_seq.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// Records that the call sent with sequence number `seq` received an HTTP
+    /// response (any status). No effect for `seq == 0` or an unknown service.
+    pub fn note_answered(&self, service: &str, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        if let Some(w) = self.service_windows.get(service) {
+            w.max_answered_seq.fetch_max(seq, Ordering::Relaxed);
+        }
+    }
+
+    /// True when a call sent after sequence number `seq` has been answered.
+    /// A transport failure of call `seq` is then local to that call rather
+    /// than a link-wide stall. False for `seq == 0` or an unknown service.
+    pub fn answered_after(&self, service: &str, seq: u64) -> bool {
+        seq != 0
+            && self
+                .service_windows
+                .get(service)
+                .is_some_and(|w| w.max_answered_seq.load(Ordering::Relaxed) > seq)
+    }
+
+    /// Returns the number of transport-driven window halvings per service.
+    pub fn get_all_congestion_decreases(&self) -> HashMap<String, u64> {
+        self.service_windows
+            .iter()
+            .map(|r| {
+                (
+                    r.key().clone(),
+                    r.value().congestion_decrease_count.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+
     /// Returns the current concurrency window size for a service.
     pub fn current_window(&self, service: &str) -> usize {
         self.service_windows
@@ -509,7 +721,8 @@ impl ConcurrencyController {
             .collect()
     }
 
-    /// Returns the lowest window each service was ever reduced to via 429 halving
+    /// Returns the lowest window each service was ever reduced to by a halving
+    /// (429 or transport failures)
     /// (the AIMD floor). Observability for the throttling-collapse signal.
     pub fn get_all_min_windows(&self) -> HashMap<String, usize> {
         self.service_windows
@@ -609,5 +822,62 @@ impl ConcurrencyController {
 impl Default for ConcurrencyController {
     fn default() -> Self {
         Self::new(2, 30)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Counts the congestion warnings reaching the global logger.
+    struct CountingLogger;
+    static CONGESTION_WARNINGS: AtomicUsize = AtomicUsize::new(0);
+
+    impl log::Log for CountingLogger {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            if record.level() == log::Level::Warn
+                && record.args().to_string().contains("Slow network to")
+            {
+                CONGESTION_WARNINGS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// Triggers one transport-driven halving: failures on distinct APIs share no
+    /// common API, so the third one halves the window.
+    fn trigger_halving(controller: &ConcurrencyController) -> bool {
+        let epoch = controller.congestion_epoch("graph");
+        controller.report_transport_failure("graph", &["a"], epoch);
+        controller.report_transport_failure("graph", &["b"], epoch);
+        controller.report_transport_failure("graph", &["c"], epoch)
+    }
+
+    #[tokio::test]
+    async fn first_congestion_decrease_warns_once() {
+        static LOGGER: CountingLogger = CountingLogger;
+        assert!(log::set_logger(&LOGGER).is_ok());
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let controller = ConcurrencyController::new(1, 64);
+        controller.acquire_slot("graph").await;
+        controller.release_slot("graph");
+        let warned = || {
+            controller
+                .service_windows
+                .get("graph")
+                .is_some_and(|w| w.congestion_warned.load(Ordering::Relaxed))
+        };
+        assert!(!warned());
+
+        for _ in 0..3 {
+            assert!(trigger_halving(&controller));
+        }
+        assert!(warned());
+        assert_eq!(controller.get_all_congestion_decreases()["graph"], 3);
+        assert_eq!(CONGESTION_WARNINGS.load(Ordering::Relaxed), 1);
     }
 }

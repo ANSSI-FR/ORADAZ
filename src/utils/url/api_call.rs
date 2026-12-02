@@ -63,12 +63,13 @@ fn exchange_batch_root(url: &str) -> Option<String> {
 /// Returns `Some(item)` when the URL must be dropped (caller should append it
 /// to the result and continue), `None` when the URL still has budget left.
 fn check_retry_exhaustion(url: &Url, limits: &RetryLimits) -> Option<ApiCallItem> {
-    // Only the *permanent* budget (real 4xx-prereq / 5xx errors, counted in
+    // Only the *permanent* budget (real 403-prereq / 5xx errors, counted in
     // `retry_number`) abandons a URL at dispatch. Transient causes — 429
     // throttling and transport failures — are not killed on a fixed count here;
-    // their sole bound is the per-bucket liveness ceiling (`Stats`),
-    // applied at the re-queue sites (`prepare_rate_limit_retries` for throttle,
-    // `finalize_retry` for network). The `rate_limit_*` fields of `limits` are
+    // they are bounded by the per-bucket liveness ceiling (`Stats`) and, for
+    // single-request timeouts at a stable concurrency, `networkRetryLimit`,
+    // both applied at the re-queue sites (`prepare_rate_limit_retries` for
+    // throttle, `finalize_retry` for network). The `rate_limit_*` fields of `limits` are
     // therefore intentionally unused here.
     if url.retry_number < limits.retry {
         return None;
@@ -123,13 +124,15 @@ impl ApiCall {
         urls: &mut Vec<Url>,
         limits: RetryLimits,
     ) -> Result<Vec<ApiCallItem>, Error> {
-        // A forced-single URL must never enter a batch envelope: when it is
-        // the next LIFO candidate, dispatch it through the default single
-        // builder whatever the service. Together with the per-loop push-back
-        // guards below, this makes the invariant two-sided (same pattern as
-        // the ARG / exchange-root routing): the batchers' first pop is never
-        // forced, and a forced URL deeper in the tail ends the batch early.
-        if urls.last().is_some_and(|u| u.force_single) {
+        // A URL that must be dispatched single (forced after a batch failure,
+        // or declaring an extended per-API timeout) never enters a batch
+        // envelope: when it is the next LIFO candidate, dispatch it through
+        // the default single builder whatever the service. Together with the
+        // per-loop push-back guards below, this makes the invariant two-sided
+        // (same pattern as the ARG / exchange-root routing): the batchers'
+        // first pop is never dispatch-single, and a dispatch-single URL deeper
+        // in the tail ends the batch early.
+        if urls.last().is_some_and(|u| u.dispatch_single()) {
             return ApiCall::get_default_next_api_call(service.to_string(), urls, limits);
         }
         let api_call = match service {
@@ -261,12 +264,13 @@ impl ApiCall {
         for _ in 0..batch_size {
             match urls.pop() {
                 Some(url) => {
-                    // A forced-single URL must not be absorbed into this batch:
+                    // A URL that must be dispatched single (forced, or declaring an extended
+                    // per-API timeout) must not be absorbed into this batch:
                     // push it back untouched and stop filling — it becomes the
                     // next LIFO candidate and the `ApiCall::from` pre-check
                     // dispatches it single. The queue is never scanned or
                     // reordered (the LIFO/DFS dispatch order is load-bearing).
-                    if url.force_single {
+                    if url.dispatch_single() {
                         urls.push(url);
                         break;
                     }
@@ -402,6 +406,7 @@ impl ApiCall {
                     forced_single_tracker: None,
                     post_body: None,
                     timeout_strikes: 0,
+                    stable_network_failures: 0,
                 },
                 success_code: 200,
                 value_pointer: "/responses".to_string(),
@@ -431,6 +436,7 @@ impl ApiCall {
                     forced_single_tracker: None,
                     post_body: None,
                     timeout_strikes: 0,
+                    stable_network_failures: 0,
                 },
                 success_code: 200,
                 value_pointer: "/responses".to_string(),
@@ -473,11 +479,12 @@ impl ApiCall {
         for _ in 0..batch_size {
             match urls.pop() {
                 Some(url) => {
-                    // A forced-single URL must not be absorbed into this batch:
+                    // A URL that must be dispatched single (forced, or declaring an extended
+                    // per-API timeout) must not be absorbed into this batch:
                     // push it back untouched and stop filling — it becomes the
                     // next LIFO candidate and the `ApiCall::from` pre-check
                     // dispatches it single. Never scan or reorder the queue.
-                    if url.force_single {
+                    if url.dispatch_single() {
                         urls.push(url);
                         break;
                     }
@@ -575,6 +582,7 @@ impl ApiCall {
                 forced_single_tracker: None,
                 post_body: None,
                 timeout_strikes: 0,
+                stable_network_failures: 0,
             },
             success_code: 200,
             value_pointer: "/responses".to_string(),
@@ -625,11 +633,12 @@ impl ApiCall {
         for _ in 0..batch_size {
             match urls.pop() {
                 Some(url) => {
-                    // A forced-single URL must not be absorbed into this batch:
+                    // A URL that must be dispatched single (forced, or declaring an extended
+                    // per-API timeout) must not be absorbed into this batch:
                     // push it back untouched and stop filling — it becomes the
                     // next LIFO candidate and the `ApiCall::from` pre-check
                     // dispatches it single. Never scan or reorder the queue.
-                    if url.force_single {
+                    if url.dispatch_single() {
                         urls.push(url);
                         break;
                     }
@@ -745,6 +754,7 @@ impl ApiCall {
                 forced_single_tracker: None,
                 post_body: None,
                 timeout_strikes: 0,
+                stable_network_failures: 0,
             },
             success_code: 200,
             value_pointer: "/responses".to_string(),

@@ -4,6 +4,7 @@ use oradaz::utils::config::{ServiceOverride, ServiceOverrides};
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::{Duration, advance, pause, timeout};
 
 #[tokio::test]
@@ -528,6 +529,118 @@ async fn release_wakes_parked_waiter_per_service() {
         .expect("A-waiter task panicked");
 }
 
+/// One freed slot wakes exactly one parked waiter: the other two stay parked
+/// (no re-park, so the park counter does not move) and only one acquires.
+#[tokio::test(start_paused = true)]
+async fn release_wakes_exactly_one_parked_waiter() {
+    let controller = Arc::new(ConcurrencyController::new(1, 1));
+    let service = "wake-one";
+    let acquired = Arc::new(AtomicUsize::new(0));
+
+    controller.acquire_slot(service).await;
+
+    let mut waiters = Vec::new();
+    for _ in 0..3 {
+        let c = Arc::clone(&controller);
+        let counter = Arc::clone(&acquired);
+        waiters.push(tokio::spawn(async move {
+            c.acquire_slot(service).await;
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    // Window 1 == max 1, so every park counts as a ceiling park: wait for all 3.
+    for _ in 0..100 {
+        if controller.get_all_slot_wait_events().get(service) == Some(&3) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        controller.get_all_slot_wait_events().get(service),
+        Some(&3),
+        "the three waiters must be parked before the release"
+    );
+    assert_eq!(acquired.load(Ordering::SeqCst), 0);
+
+    controller.release_slot(service);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        acquired.load(Ordering::SeqCst),
+        1,
+        "exactly one waiter must acquire the single freed slot"
+    );
+    assert_eq!(
+        controller.get_all_slot_wait_events().get(service),
+        Some(&3),
+        "the other waiters must not be woken (a woken loser would re-park and count again)"
+    );
+
+    for w in waiters {
+        w.abort();
+    }
+}
+
+/// A waiter that was notified but cancelled before running forwards the wakeup:
+/// the next parked waiter still acquires the freed slot.
+#[tokio::test(start_paused = true)]
+async fn dropped_notified_waiter_forwards_wakeup() {
+    let controller = Arc::new(ConcurrencyController::new(1, 1));
+    let service = "forward";
+
+    controller.acquire_slot(service).await;
+
+    let c = Arc::clone(&controller);
+    let waiter_a = tokio::spawn(async move { c.acquire_slot(service).await });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let c = Arc::clone(&controller);
+    let waiter_b = tokio::spawn(async move { c.acquire_slot(service).await });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiter_a.is_finished() && !waiter_b.is_finished());
+
+    // Release notifies A (first in line); abort it before it is scheduled.
+    controller.release_slot(service);
+    waiter_a.abort();
+
+    timeout(Duration::from_secs(1), waiter_b)
+        .await
+        .expect("B must receive the wakeup forwarded by the dropped A")
+        .expect("B task failed");
+}
+
+/// A window increase makes room for a parked waiter without any release.
+#[tokio::test(start_paused = true)]
+async fn window_increase_wakes_parked_waiter() {
+    let controller = Arc::new(ConcurrencyController::new(2, 10).with_slow_start(true));
+    let service = "grow";
+
+    controller.acquire_slot(service).await;
+    controller.acquire_slot(service).await;
+    assert_eq!(controller.current_window(service), 2);
+
+    let c = Arc::clone(&controller);
+    let waiter = tokio::spawn(async move { c.acquire_slot(service).await });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiter.is_finished(), "C must park while 2/2 are in flight");
+
+    // At window 2 a single success reaches ceil(2/2): the window grows to 3.
+    controller.report_success(service);
+    assert_eq!(controller.current_window(service), 3);
+
+    timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("a window increase must wake a parked waiter without a release")
+        .expect("C task failed");
+}
+
 /// `get_all_slot_wait_events` counts a park as cap-contention only when the
 /// window is at its ceiling (`current >= max_window`). With min=max=1 the window
 /// is always at its ceiling, so a second acquire parks and increments the counter.
@@ -670,6 +783,9 @@ mod build_service_aware_throttling_tests {
                 retry_backoff_cap_ms: None,
                 prereq_recheck_cache_secs: None,
                 liveness_ceiling_secs: None,
+                max_dump_duration_secs: None,
+                network_retry_limit: None,
+                force_http1: None,
                 service_overrides: None,
                 default_retry_after_seconds: None,
                 emergency_accounts_custom_attributes: None,
@@ -824,4 +940,220 @@ mod build_service_aware_throttling_tests {
         let (_, controller) = build_service_aware_throttling(&config);
         assert_eq!(controller.current_window("graph"), 20);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Transport-failure congestion control
+// ---------------------------------------------------------------------------
+
+/// Materializes the `graph` window (default 2..150) and returns the controller.
+async fn congestion_controller() -> ConcurrencyController {
+    let controller = ConcurrencyController::new(2, 150);
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    controller
+}
+
+#[tokio::test]
+async fn single_slow_bucket_never_shrinks_window() {
+    let controller = congestion_controller().await;
+    for _ in 0..50 {
+        let epoch = controller.congestion_epoch("graph");
+        assert!(!controller.report_transport_failure("graph", &["slow"], epoch));
+    }
+    assert_eq!(controller.current_window("graph"), 150);
+    assert_eq!(controller.congestion_epoch("graph"), 0);
+}
+
+#[tokio::test]
+async fn single_slow_api_in_mixed_batches_never_shrinks_window() {
+    let controller = congestion_controller().await;
+    let batches: [&[&str]; 4] = [&["a", "b"], &["a", "c"], &["a", "d", "e"], &["a"]];
+    for i in 0..50 {
+        let epoch = controller.congestion_epoch("graph");
+        assert!(!controller.report_transport_failure("graph", batches[i % 4], epoch));
+    }
+    assert_eq!(controller.current_window("graph"), 150);
+    assert_eq!(controller.congestion_epoch("graph"), 0);
+}
+
+#[tokio::test]
+async fn failures_across_two_buckets_halve_once_per_epoch() {
+    let controller = congestion_controller().await;
+    assert!(!controller.report_transport_failure("graph", &["a"], 0));
+    assert!(!controller.report_transport_failure("graph", &["a"], 0));
+    assert_eq!(controller.current_window("graph"), 150);
+    assert!(controller.report_transport_failure("graph", &["b"], 0));
+    assert_eq!(controller.current_window("graph"), 75);
+    assert_eq!(controller.congestion_epoch("graph"), 1);
+    for i in 0..10 {
+        let api = if i % 2 == 0 { "a" } else { "b" };
+        assert!(!controller.report_transport_failure("graph", &[api], 0));
+    }
+    assert_eq!(controller.current_window("graph"), 75);
+    assert_eq!(controller.get_all_congestion_decreases()["graph"], 1);
+}
+
+#[tokio::test]
+async fn batches_without_common_api_halve() {
+    let controller = congestion_controller().await;
+    assert!(!controller.report_transport_failure("graph", &["a", "b"], 0));
+    assert!(!controller.report_transport_failure("graph", &["c", "d"], 0));
+    assert!(controller.report_transport_failure("graph", &["a", "c"], 0));
+    assert_eq!(controller.current_window("graph"), 75);
+}
+
+#[tokio::test]
+async fn stale_epoch_failures_are_ignored() {
+    let controller = congestion_controller().await;
+    for api in ["a", "b", "c"] {
+        controller.report_transport_failure("graph", &[api], 0);
+    }
+    assert_eq!(controller.congestion_epoch("graph"), 1);
+    // Sent in epoch 0: ignored, even though they would satisfy the rule.
+    for api in ["a", "b", "c", "d"] {
+        assert!(!controller.report_transport_failure("graph", &[api], 0));
+    }
+    assert_eq!(controller.current_window("graph"), 75);
+    // Epoch 1 starts with an empty failure count: two failures are not enough.
+    assert!(!controller.report_transport_failure("graph", &["a"], 1));
+    assert!(!controller.report_transport_failure("graph", &["b"], 1));
+    assert_eq!(controller.current_window("graph"), 75);
+}
+
+#[tokio::test]
+async fn congestion_reduced_clears_when_window_back_to_max() {
+    let controller = ConcurrencyController::new(2, 4);
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    assert!(!controller.congestion_reduced("graph"));
+    for api in ["a", "b", "c"] {
+        controller.report_transport_failure("graph", &[api], 0);
+    }
+    assert_eq!(controller.current_window("graph"), 2);
+    assert!(controller.congestion_reduced("graph"));
+    for _ in 0..20 {
+        controller.report_success("graph");
+    }
+    assert_eq!(controller.current_window("graph"), 4);
+    assert!(!controller.congestion_reduced("graph"));
+    // A later 429 reduction is not transport-driven.
+    controller.report_429("graph");
+    assert!(!controller.congestion_reduced("graph"));
+}
+
+/// Congestion halvings feed the same window telemetry as 429 halvings: the
+/// floor depth, and the time spent pinned at the floor. `decrease_count` stays
+/// 429-only.
+#[tokio::test]
+async fn congestion_halvings_record_floor_and_time_at_floor() {
+    pause();
+    let controller = ConcurrencyController::new(2, 8);
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+
+    // 8 → 4 → 2, one epoch each.
+    for epoch in 0..2 {
+        for api in ["a", "b", "c"] {
+            controller.report_transport_failure("graph", &[api], epoch);
+        }
+    }
+    assert_eq!(controller.current_window("graph"), 2);
+    assert_eq!(controller.get_all_min_windows()["graph"], 2);
+    assert_eq!(controller.get_all_congestion_decreases()["graph"], 2);
+    assert_eq!(
+        controller
+            .get_all_decreases()
+            .get("graph")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "decrease_count is 429-only"
+    );
+
+    advance(Duration::from_secs(6)).await;
+    assert!(
+        controller.get_all_time_at_floor_secs()["graph"] >= 5,
+        "time at floor must accrue after a congestion collapse"
+    );
+}
+
+/// A trigger firing while the window is already below max (at the floor after
+/// a 429) still marks the window as congestion-reduced.
+#[tokio::test]
+async fn congestion_flag_set_when_window_already_at_floor() {
+    let controller = ConcurrencyController::new(2, 4);
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    controller.report_429("graph"); // 4 → 2
+    assert!(!controller.congestion_reduced("graph"));
+
+    let mut halved = false;
+    for api in ["a", "b", "c"] {
+        halved |= controller.report_transport_failure("graph", &[api], 0);
+    }
+    assert!(!halved, "already at the floor: nothing to halve");
+    assert!(controller.congestion_reduced("graph"));
+}
+
+/// A trigger at the floor does not advance the epoch: later failures are still
+/// at a stable concurrency, and the failure state restarts from zero.
+#[tokio::test]
+async fn epoch_does_not_advance_at_floor() {
+    let controller = ConcurrencyController::new(2, 4);
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    controller.report_429("graph"); // 4 → 2 (floor)
+    for api in ["a", "b", "c"] {
+        controller.report_transport_failure("graph", &[api], 0);
+    }
+    assert_eq!(controller.congestion_epoch("graph"), 0);
+    // Failure state was reset: two more failures do not re-trigger.
+    assert!(!controller.report_transport_failure("graph", &["d"], 0));
+    assert!(!controller.report_transport_failure("graph", &["e"], 0));
+    assert_eq!(controller.congestion_epoch("graph"), 0);
+}
+
+/// A call counts as "answered after" a send only if a call with a strictly
+/// higher send sequence number has been answered.
+#[tokio::test]
+async fn answered_after_only_for_later_sends() {
+    let controller = ConcurrencyController::new(1, 10);
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+
+    let s1 = controller.next_send_seq("graph");
+    let s2 = controller.next_send_seq("graph");
+    assert!(s2 > s1);
+    controller.note_answered("graph", s2);
+
+    assert!(controller.answered_after("graph", s1));
+    assert!(!controller.answered_after("graph", s2));
+}
+
+/// Answers arriving out of order never lower the recorded maximum.
+#[tokio::test]
+async fn answered_out_of_order_keeps_max() {
+    let controller = ConcurrencyController::new(1, 10);
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+
+    let _s1 = controller.next_send_seq("graph");
+    let s2 = controller.next_send_seq("graph");
+    let s3 = controller.next_send_seq("graph");
+    controller.note_answered("graph", s3);
+    controller.note_answered("graph", s2);
+
+    assert!(controller.answered_after("graph", s2));
+}
+
+/// An unknown service yields sequence 0 and never reports a later answer, so
+/// callers keep the conservative (deferring) behaviour.
+#[tokio::test]
+async fn unknown_service_is_conservative() {
+    let controller = ConcurrencyController::new(1, 10);
+    assert_eq!(controller.next_send_seq("nope"), 0);
+    controller.note_answered("nope", 5);
+    assert!(!controller.answered_after("nope", 0));
+    assert!(!controller.answered_after("nope", 1));
 }

@@ -155,8 +155,10 @@ pub struct Config {
     #[serde(rename = "dispatchBurstCap")]
     pub dispatch_burst_cap: Option<usize>,
     /// Maximum number of retries per URL before marking it as an error (default: 5).
-    /// Counts only "real" errors (4xx prereq, 5xx). 429 retries are tracked separately
-    /// via `rate_limit_retry_limit` and do not consume this budget.
+    /// Counts only "real" errors (5xx, 401, 403 prereq and other unexpected non-429
+    /// statuses). 429 retries (`rate_limit_retry_limit`) and transport failures
+    /// (`network_retry_limit`, liveness ceiling) are tracked separately and do not
+    /// consume this budget.
     #[serde(rename = "urlRetryLimit")]
     pub url_retry_limit: Option<usize>,
     /// Per-URL retry budget for 429 (Too Many Requests) responses (default: 50),
@@ -185,23 +187,46 @@ pub struct Config {
     #[serde(rename = "retryBackoffCapMs")]
     pub retry_backoff_cap_ms: Option<u64>,
     /// Time window in seconds during which a successful prereq re-check is trusted:
-    /// if another URL of the same service hits a 4xx within this window, no new
+    /// if another URL of the same service hits a 403 within this window, no new
     /// re-check is spawned (the URL consumes its own retry budget instead).
-    /// Default: 90 s. Set to 0 to disable the cache and re-check on every 4xx.
+    /// Default: 90 s. Set to 0 to disable the cache and re-check on every 403.
     #[serde(rename = "prereqRecheckCacheSecs")]
     pub prereq_recheck_cache_secs: Option<u64>,
-    /// Per-bucket liveness ceiling (seconds, default 900 = 15 min). This is the
-    /// sole bound on transient (429 / network) retries, which are not abandoned
-    /// on a fixed count: a `(service, api)` bucket that has written no
-    /// data for this long despite retrying is abandoned (lost data,
-    /// `ThrottleStalled` / `NetworkStalled`) so the run always terminates. A
-    /// draining bucket keeps resetting it and is never dropped. Keep
+    /// Per-bucket liveness ceiling (seconds, default 900 = 15 min). It bounds
+    /// transient (429 / network) retries, which are not abandoned on a fixed
+    /// count (the only fixed budget is `networkRetryLimit`, for single-request
+    /// timeouts at a stable concurrency): a `(service, api)` bucket that has
+    /// cumulated this much activity time without progress despite retrying is
+    /// abandoned (lost data, `ThrottleStalled` / `NetworkStalled`) so the run
+    /// always terminates. Activity time covers a request in flight, a 429
+    /// cooldown wait and a network backoff; time queued in the pool or waiting
+    /// for a slot is not counted, so the real elapsed time can be much longer
+    /// and only `maxDumpDurationSecs` bounds the total duration. A draining
+    /// bucket keeps resetting it and is never dropped. Keep
     /// **≥ `rateLimitMaxWaitSecs`** (strictly greater is safest: when the two are
     /// equal, a single max-clamped cooldown lasting the whole window can trip the
     /// ceiling on the next 429). `validate()` warns when it falls below.
     /// Must be > 0 (0 would re-introduce unbounded transient retries).
     #[serde(rename = "livenessCeilingSecs")]
     pub liveness_ceiling_secs: Option<u64>,
+    /// Maximum collection duration in seconds (default 0 = disabled). Once
+    /// reached, no new request is sent and every URL not yet collected is
+    /// recorded as lost (`DumpDeadline`); the run still ends as a normal
+    /// archive. Requests already on the wire finish first, so the effective
+    /// duration can reach this value plus `httpTimeoutMaxSeconds`.
+    #[serde(rename = "maxDumpDurationSecs")]
+    pub max_dump_duration_secs: Option<u64>,
+    /// Per-URL budget of network retries made at a stable concurrency (default 6,
+    /// 0 = disabled). Failures that coincide with a congestion-driven window
+    /// decrease do not count. Once exhausted, the URL is recorded as lost
+    /// (`NetworkRetryLimit`) instead of retrying until `livenessCeilingSecs`.
+    #[serde(rename = "networkRetryLimit")]
+    pub network_retry_limit: Option<usize>,
+    /// Restrict the HTTP client to HTTP/1.1 (default false): requests use several
+    /// TCP connections instead of one multiplexed HTTP/2 connection, which can
+    /// behave better on a slow or lossy link.
+    #[serde(rename = "forceHttp1")]
+    pub force_http1: Option<bool>,
     /// Per-service overrides for throughput-sensitive parameters. See
     /// `ServiceOverride` for the list of fields. Services not listed here use
     /// the global values.
@@ -282,6 +307,9 @@ pub struct StoredConfig {
     pub retry_backoff_cap_ms: Option<u64>,
     pub prereq_recheck_cache_secs: Option<u64>,
     pub liveness_ceiling_secs: Option<u64>,
+    pub max_dump_duration_secs: Option<u64>,
+    pub network_retry_limit: Option<usize>,
+    pub force_http1: Option<bool>,
     pub service_overrides: Option<ServiceOverrides>,
     pub logs_days_filter: Option<u32>,
     pub shuffle_urls: Option<bool>,
@@ -482,12 +510,30 @@ impl Config {
         config.prereq_recheck_cache_secs.unwrap_or(90)
     }
 
-    /// Per-bucket liveness ceiling (seconds). The sole bound on transient (429 /
-    /// network) retries, which are not abandoned on a fixed count — a bucket with
-    /// no data written for this long is abandoned so the run terminates. Default
-    /// 900 (= 15 min).
+    /// Per-bucket liveness ceiling (seconds). It bounds transient (429 / network)
+    /// retries, which are not abandoned on a fixed count (except single-request
+    /// timeouts at a stable concurrency, see `networkRetryLimit`) — a bucket that
+    /// has cumulated this much activity time (request in flight, 429 cooldown
+    /// wait, network backoff; not time queued or waiting for a slot) without
+    /// progress is abandoned so the run terminates. Default 900 (= 15 min).
     pub fn liveness_ceiling_secs(config: &Config) -> u64 {
         config.liveness_ceiling_secs.unwrap_or(900)
+    }
+
+    /// Per-URL budget of network retries at a stable concurrency; `0` disables it.
+    /// Default 6.
+    pub fn network_retry_limit(config: &Config) -> usize {
+        config.network_retry_limit.unwrap_or(6)
+    }
+
+    /// Whether the HTTP client is restricted to HTTP/1.1. Default `false`.
+    pub fn force_http1(config: &Config) -> bool {
+        config.force_http1.unwrap_or(false)
+    }
+
+    /// Maximum collection duration in seconds; `0` (default) disables the limit.
+    pub fn max_dump_duration_secs(config: &Config) -> u64 {
+        config.max_dump_duration_secs.unwrap_or(0)
     }
 
     pub fn logs_days_filter(config: &Config) -> u32 {
@@ -776,9 +822,10 @@ impl Config {
                 "stallDetectionTimeout must be greater than 0".to_string(),
             ));
         }
-        // The liveness ceiling is the ONLY bound on transient (429 / network)
-        // retries; `0` would let a never-draining bucket retry forever and the
-        // run never terminate.
+        // The liveness ceiling is the bound on transient (429 / network)
+        // retries, alongside `networkRetryLimit` for single-request timeouts at
+        // a stable concurrency; `0` would let a never-draining bucket retry
+        // forever and the run never terminate.
         if self.liveness_ceiling_secs == Some(0) {
             return Err(Error::InvalidConfigValue(
                 "livenessCeilingSecs must be greater than 0".to_string(),
@@ -811,6 +858,17 @@ impl Config {
                     );
                 }
             }
+        }
+        // A limit not above the largest request timeout can end the collection
+        // before a single slow request completes. Warn rather than reject: the
+        // value is valid and the run still ends normally.
+        let max_duration = Self::max_dump_duration_secs(self);
+        let max_http_timeout = Self::http_timeout_max_seconds(self);
+        if max_duration >= 1 && max_duration <= max_http_timeout {
+            warn!(
+                "{:FL$}maxDumpDurationSecs ({}) is not above httpTimeoutMaxSeconds ({}): the collection can end before a slow request completes; most URLs will be recorded as not collected (DumpDeadline).",
+                "Config", max_duration, max_http_timeout
+            );
         }
         // The stall-detection timeout must stay at least as large as every
         // service's rateLimitMaxWaitSecs: a worker waiting out a single honoured
@@ -894,6 +952,9 @@ impl Config {
             retry_backoff_cap_ms: self.retry_backoff_cap_ms,
             prereq_recheck_cache_secs: self.prereq_recheck_cache_secs,
             liveness_ceiling_secs: self.liveness_ceiling_secs,
+            max_dump_duration_secs: self.max_dump_duration_secs,
+            network_retry_limit: self.network_retry_limit,
+            force_http1: self.force_http1,
             service_overrides: self.service_overrides.clone(),
             logs_days_filter: self.logs_days_filter,
             shuffle_urls: self.shuffle_urls,
@@ -1016,6 +1077,9 @@ impl ConfigParser {
         "retryBackoffCapMs",
         "prereqRecheckCacheSecs",
         "livenessCeilingSecs",
+        "maxDumpDurationSecs",
+        "networkRetryLimit",
+        "forceHttp1",
         "serviceOverrides",
         "logsDaysFilter",
         "shuffleUrls",

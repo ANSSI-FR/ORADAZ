@@ -246,6 +246,10 @@ pub enum Error {
     InvalidTokenToCheck,
     /// Failed to retrieve organization details for PIM status check.
     CannotRetrieveOrganization,
+    /// Network failure (send or body read) during a prerequisite check. Says
+    /// nothing about the rights being checked, so callers treat it as transient.
+    /// Wraps the site-specific error it stands for; it displays as that error.
+    PrerequisiteTransport(Box<Error>),
     /// Failed to retrieve Entra ID roles for the current user.
     CannotRetrieveCurrentUserEntraRoles,
     /// The current user lacks the necessary Entra ID roles.
@@ -361,6 +365,7 @@ impl fmt::Display for Error {
             | Error::RefreshTokenNewScope(msg)
             | Error::ClientCredentialsFlowCreation(msg)
             | Error::ClientCredentialsFlowAuthentication(msg) => write!(f, "{msg}"),
+            Error::PrerequisiteTransport(inner) => write!(f, "{inner}"),
             _ => write!(f, "{self:?}"),
         }
     }
@@ -541,6 +546,7 @@ mod tests {
             forced_single_tracker: None,
             post_body: None,
             timeout_strikes: 0,
+            stable_network_failures: 0,
         };
         let err = Error::UrlRetryLimit(Box::new(url));
         let display = format!("{}", err);
@@ -567,6 +573,7 @@ mod tests {
             forced_single_tracker: None,
             post_body: None,
             timeout_strikes: 0,
+            stable_network_failures: 0,
         }
     }
 

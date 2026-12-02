@@ -77,6 +77,12 @@ pub struct Url {
     /// the serialised form when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub timeout_strikes: usize,
+    /// Number of network failures of this URL that occurred at a stable
+    /// concurrency (no congestion-driven window decrease since the call was
+    /// sent). Bounded by `networkRetryLimit`. Not inherited by the next page of
+    /// a paginated response. Omitted from the serialised form when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stable_network_failures: usize,
 }
 
 /// Terminal outcome of a batch→single fallback transition.
@@ -175,6 +181,27 @@ pub struct ExpectedErrorCode {
     pub breaker_eligible: bool,
 }
 
+/// Value of the API's `http_timeout_seconds` behavior key when it is a valid
+/// extended per-API timeout: an integer greater than zero once trimmed.
+/// Non-numeric, empty or zero values yield `None`.
+pub fn declared_http_timeout_secs(behavior: &HashMap<String, String>) -> Option<u64> {
+    behavior
+        .get("http_timeout_seconds")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+}
+
+impl Url {
+    /// Whether this URL must go out as a single request, never inside a batch
+    /// envelope: it was forced single after a batch failure, or its API
+    /// declares an extended per-API timeout (a slow endpoint must not hold its
+    /// batch neighbours). Unlike `force_single`, it carries no fallback
+    /// telemetry.
+    pub fn dispatch_single(&self) -> bool {
+        self.force_single || declared_http_timeout_secs(&self.api_behavior).is_some()
+    }
+}
+
 /// `skip_serializing_if` predicate so a `false` flag (`breaker_eligible`,
 /// `Url::force_single`) is omitted from the serialised form, keeping the wire
 /// shape unchanged for the common case.
@@ -182,8 +209,9 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// `skip_serializing_if` predicate so a zero `timeout_strikes` is omitted,
-/// keeping the wire shape unchanged for the common case.
+/// `skip_serializing_if` predicate so a zero `timeout_strikes` or
+/// `stable_network_failures` is omitted, keeping the wire shape unchanged for
+/// the common case.
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -273,11 +301,13 @@ pub struct ApiCall {
 
 /// Retry budgets applied when a URL is about to be dispatched.
 ///
-/// `retry` counts real errors (4xx prereq, 5xx) and is the **only** circuit
-/// breaker enforced at dispatch (`check_retry_exhaustion`). Transient causes
-/// (429 throttling, transport failures) are not abandoned on a fixed budget —
-/// the per-bucket liveness ceiling (`Stats`) is their sole bound — so
-/// `check_retry_exhaustion` reads only `retry`. The `rate_limit_retry` /
+/// `retry` counts real errors (5xx, 401, 403 prereq and other unexpected
+/// non-429 statuses) and is the **only** circuit breaker enforced at dispatch
+/// (`check_retry_exhaustion`). Transient causes
+/// (429 throttling, transport failures) are not abandoned on a fixed budget at
+/// dispatch — they are bounded by the per-bucket liveness ceiling (`Stats`) and,
+/// for single-request timeouts at a stable concurrency, by `networkRetryLimit`
+/// (applied at re-queue) — so `check_retry_exhaustion` reads only `retry`. The `rate_limit_retry` /
 /// `rate_limit_max_wait_secs` fields are **not read** here; they are kept on the
 /// struct so the many `RetryLimits { … }` construction sites need not change, and
 /// remain available should a future per-bucket budget want them. The underlying

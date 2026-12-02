@@ -8,31 +8,32 @@ rust-version = "1.96"
 anstyle = "1.0.14"
 base64 = "0.23.1"
 chrono = "0.4.45"
-clap = {version = "4.6.7", features = ["derive"]}
+clap = {version = "4.6.10", features = ["derive"]}
 crossterm = "0.29.0"
 dashmap = "6.2.1"
-jsonwebtoken = {version = "11.1.0", default-features = false, features = ["use_pem", "rust_crypto"]}
+jsonwebtoken = {version = "12.0.0", default-features = false, features = ["use_pem", "rust_crypto"]}
 log = {version = "0.4.35", features = ["max_level_trace", "release_max_level_trace"]}
 mimalloc = {version = "0.1", default-features = false}
 mla = {version = "2.1.0", default-features = false, features = ["send"]}
-rand = "0.10.3"
-regex = "1.13.1"
-reqwest = {version = "0.13.5", features = ["json", "form", "http2"]}
+rand = "0.10.4"
+regex = "1.13.2"
+reqwest = {version = "0.13.5", features = ["json", "form", "http2", "gzip"]}
 serde = {version = "1.0.229", features = ["derive", "rc"]}
 serde-xml-rs = "0.8.2"
 serde_json = "1.0.154"
-sha2 = "0.11.1"
+sha2 = "0.11.2"
 tokio = {version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal", "io-util", "io-std", "net"]}
-url = "2.5.8"
-uuid = {version = "1.29.2", features = ["v4"]}
+url = "2.5.9"
+uuid = {version = "1.29.3", features = ["v4"]}
 xml = "1.4.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation","Win32_System_Console","Win32_System_ProcessStatus","Win32_System_Threading"] }
 
 [dev-dependencies]
+flate2 = "1.1.11"
 proptest = "1.12.0"
-rstest = "0.28.0"
+rstest = "0.29.1"
 tempfile = "3.27.0"
 tokio = {version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal", "io-util", "io-std", "net", "test-util"]}
 wiremock = "0.6.5"

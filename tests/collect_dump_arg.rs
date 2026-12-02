@@ -65,6 +65,7 @@ fn create_arg_url(base: &str) -> OradazUrl {
         forced_single_tracker: None,
         post_body: Some(json!({"query": "Resources", "subscriptions": ["sub-1"]})),
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -328,6 +329,7 @@ fn partition_url() -> OradazUrl {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 

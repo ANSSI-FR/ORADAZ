@@ -9,6 +9,7 @@ pub mod orchestration;
 pub mod ratelimit;
 pub mod request;
 pub mod response;
+pub mod stop;
 
 use crate::collect::auth::AuthError;
 use crate::collect::auth::tokens::{SharedTokenState, Tokens};
@@ -16,6 +17,7 @@ use crate::collect::dump::concurrency::ConcurrencyController;
 use crate::collect::dump::conditions::ConditionChecker;
 use crate::collect::dump::orchestration::dump::dump as process_dump;
 use crate::collect::dump::ratelimit::RateLimitManager;
+use crate::collect::dump::stop::StopSignal;
 use crate::collect::prerequisites::Prerequisites;
 use crate::collect::prerequisites::PrerequisitesMetadata;
 use crate::utils::client::OradazClient;
@@ -83,6 +85,9 @@ pub struct Dumper {
     pub apis_disabled_by_conditions: usize,
     pub prompt: Arc<dyn InteractivePrompt>,
     pub stats: Arc<Stats>,
+    /// Stop request shared with the request workers (same `Arc` as
+    /// `RequestExecutionContext::stop`).
+    pub stop: Arc<StopSignal>,
     /// Azure subscription IDs collected during the resources prereq check.
     /// Used to populate the `subscriptions` body of Azure Resource Graph
     /// requests. Empty when `noCheck=true` or the resources service is
@@ -514,9 +519,9 @@ impl Dumper {
 
         // Shared statistics collected throughout the dump and written to stats.json.
         let stats: Arc<Stats> = Arc::new(Stats::new());
-        // The per-bucket liveness ceiling is the only bound on transient (429 /
-        // network) retries — wire it from config so a stalled
-        // bucket is abandoned and the run always terminates.
+        // The per-bucket liveness ceiling bounds transient (429 / network)
+        // retries — wire it from config so a stalled bucket is abandoned and the
+        // run always terminates.
         stats.set_liveness_ceiling_secs(Config::liveness_ceiling_secs(config));
         // Expected-error breaker: consecutive declared-benign errors on a
         // never-succeeding bucket after which its remaining URLs are skipped.
@@ -630,6 +635,7 @@ impl Dumper {
             stats,
             subscription_ids,
             logs_date_filter_and,
+            stop: Arc::new(StopSignal::new()),
         })
     }
 
@@ -738,6 +744,7 @@ impl Dumper {
             stats,
             subscription_ids: Vec::new(),
             logs_date_filter_and,
+            stop: Arc::new(StopSignal::new()),
         })
     }
 

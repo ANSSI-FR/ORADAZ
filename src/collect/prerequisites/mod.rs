@@ -807,6 +807,44 @@ impl Prerequisites {
     }
 }
 
+/// Handles HTTP 5xx responses during prerequisite checks: a server-side failure
+/// says nothing about the caller's rights, so it is reported as `inner` wrapped
+/// in `PrerequisiteTransport` (retried by the re-check, displayed like `inner`).
+///
+/// `message` is the text the caller logs when it cannot parse the response; it
+/// is logged as an error at the initial check and as a warning when `warn_only`
+/// is set (re-check). The status is logged at debug level, never the body.
+pub fn handle_5xx(
+    res: reqwest::Response,
+    warn_only: bool,
+    message: &str,
+    inner: Error,
+) -> Result<reqwest::Response, Error> {
+    let level = if warn_only {
+        log::Level::Warn
+    } else {
+        log::Level::Error
+    };
+    handle_5xx_at(res, level, message, inner)
+}
+
+/// Same as [`handle_5xx`] with an explicit level for `message`, for call sites
+/// whose parsing-failure text has its own level per mode (e.g. debug when silent).
+pub fn handle_5xx_at(
+    res: reqwest::Response,
+    level: log::Level,
+    message: &str,
+    inner: Error,
+) -> Result<reqwest::Response, Error> {
+    let status = res.status();
+    if !status.is_server_error() {
+        return Ok(res);
+    }
+    log::log!(level, "{:FL$}{}", "Prerequisites", message);
+    debug!("{:FL$}HTTP status: {}", "Prerequisites", status);
+    Err(Error::PrerequisiteTransport(Box::new(inner)))
+}
+
 /// Handles HTTP 429 (Too Many Requests) responses during prerequisite checks.
 pub fn handle_429(
     res: reqwest::Response,

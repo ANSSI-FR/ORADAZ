@@ -441,6 +441,9 @@ async fn test_schema_get_urls_with_service_filtering() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -543,6 +546,9 @@ async fn test_schema_get_urls_empty_when_no_tokens() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -626,6 +632,9 @@ fn make_minimal_config() -> Config {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -927,6 +936,53 @@ fn test_root_schemas_deserialize() {
     Schema::deserialize(full_raw).expect("schema.json must deserialize");
 }
 
+/// Identity Protection license conditions: risky users and the risk-based
+/// notification settings need P2, risk detections work on P1, and risky service
+/// principals need Workload Identities Premium (not detectable, so the 403 is a
+/// declared expected error rather than a condition). Applies to both schemas.
+#[test]
+fn identity_protection_conditions() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    for file in ["schema.json", "schema-light.json"] {
+        let raw = std::fs::read_to_string(format!("{root}/{file}")).expect("schema must exist");
+        let schema = Schema::deserialize(raw).expect("schema must deserialize");
+        let api = |name: &str| {
+            schema
+                .services
+                .iter()
+                .flat_map(|s| s.apis.iter())
+                .find(|a| a.name == name)
+                .unwrap_or_else(|| panic!("{file}: api {name} missing"))
+        };
+        let conditions = |name: &str| api(name).conditions.clone().unwrap_or_default();
+
+        assert_eq!(conditions("riskyUsers"), vec!["P2"], "{file}: riskyUsers");
+        assert_eq!(
+            conditions("riskBasedNotification"),
+            vec!["P2"],
+            "{file}: riskBasedNotification"
+        );
+        assert_eq!(
+            conditions("riskDetections"),
+            vec!["P1"],
+            "{file}: riskDetections"
+        );
+        assert_eq!(
+            conditions("riskyServicePrincipals"),
+            vec!["P1"],
+            "{file}: riskyServicePrincipals"
+        );
+        let expected = api("riskyServicePrincipals")
+            .expected_error_codes
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            expected.iter().any(|e| e.status == 403),
+            "{file}: riskyServicePrincipals must declare 403 as expected"
+        );
+    }
+}
+
 /// A schema-declared `post_body` must flow into the produced `Url` so the
 /// request path sends a POST (Exchange `InvokeCommand` cmdlet proxy). An API
 /// without `post_body` keeps the GET path (`post_body: None`).
@@ -1080,6 +1136,9 @@ fn minimal_test_config() -> Config {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,

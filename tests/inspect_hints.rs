@@ -470,3 +470,26 @@ fn remediation_service_filter_narrows_all_sections() {
         "resources unexpected line must be filtered out"
     );
 }
+
+#[test]
+fn remediation_lists_slow_network_item_when_congestion_decreases_present() {
+    let source = make_source(
+        Some(json!({
+            "unexpected_errors": 0,
+            "congestion_decreases_by_service": {"graph": 4, "resources": 0},
+        })),
+        None,
+        None,
+        vec![],
+        false,
+    );
+    let text = rendered(&source, None, false);
+    assert!(text.contains("graph"), "{text}");
+    assert!(text.contains("slow network"), "{text}");
+    assert!(text.contains("concurrency reduced 4×"), "{text}");
+    assert!(text.contains("forceHttp1"), "{text}");
+    assert!(!text.contains("resources"), "{text}");
+
+    let filtered = rendered(&source, Some("resources"), false);
+    assert!(!filtered.contains("slow network"), "{filtered}");
+}

@@ -51,6 +51,7 @@ fn create_test_url() -> OradazUrl {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -110,6 +111,7 @@ async fn test_timeout_logging_and_retry() {
             ),
             stats: Arc::clone(&stats),
             config: Arc::new(config),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -202,6 +204,7 @@ async fn test_builder_error_routes_to_real_error_retry() {
             ),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(config),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -227,6 +230,19 @@ async fn test_builder_error_routes_to_real_error_retry() {
     }
 }
 
+/// Ages the buckets by `secs` of activity time (an open span over paused
+/// time) without progress, as a call that has been in flight that long.
+async fn age_bucket(
+    stats: &Arc<oradaz::utils::stats::Stats>,
+    service: &str,
+    apis: &[&str],
+    secs: u64,
+) {
+    let span = stats.liveness_activity(service, apis);
+    tokio::time::advance(Duration::from_secs(secs)).await;
+    drop(span);
+}
+
 #[tokio::test(start_paused = true)]
 async fn finalize_retry_abandons_as_network_stalled_past_liveness_ceiling() {
     // A transport failure whose (service, api) bucket has made no progress within
@@ -238,9 +254,9 @@ async fn finalize_retry_abandons_as_network_stalled_past_liveness_ceiling() {
 
     let stats = Arc::new(oradaz::utils::stats::Stats::new());
     stats.set_liveness_ceiling_secs(1);
-    // Seed the bucket's baseline, then age it past the ceiling.
+    // Age the bucket past the ceiling with activity time and no progress.
     stats.note_progress("graph", "applications");
-    tokio::time::advance(Duration::from_secs(2)).await;
+    age_bucket(&stats, "graph", &["applications"], 2).await;
 
     let mut api_call = create_test_api_call();
     api_call.url.url = "http://127.0.0.1:1".to_string(); // closed port → connect error
@@ -265,6 +281,7 @@ async fn finalize_retry_abandons_as_network_stalled_past_liveness_ceiling() {
             ),
             stats: Arc::clone(&stats),
             config: Arc::new(config),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -338,6 +355,7 @@ async fn slot_is_held_during_cooldown_wait() {
             concurrency_controller: Arc::clone(&controller),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(config),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -451,6 +469,24 @@ fn make_request_thread(
     response_tx: mpsc::Sender<ResponseMsg>,
     update_tx: mpsc::Sender<oradaz::collect::dump::orchestration::events::CoordinatorEvent>,
 ) -> RequestsThread {
+    make_request_thread_with_controller(
+        api_call,
+        stats,
+        config,
+        response_tx,
+        update_tx,
+        Arc::new(oradaz::collect::dump::concurrency::ConcurrencyController::default()),
+    )
+}
+
+fn make_request_thread_with_controller(
+    api_call: ApiCall,
+    stats: Arc<oradaz::utils::stats::Stats>,
+    config: oradaz::utils::config::Config,
+    response_tx: mpsc::Sender<ResponseMsg>,
+    update_tx: mpsc::Sender<oradaz::collect::dump::orchestration::events::CoordinatorEvent>,
+    concurrency_controller: Arc<oradaz::collect::dump::concurrency::ConcurrencyController>,
+) -> RequestsThread {
     let client = OradazClient::new(&config).unwrap();
     let tokens = Arc::new(DashMap::new());
     tokens.insert(
@@ -466,11 +502,10 @@ fn make_request_thread(
             ratelimit_manager: Arc::new(
                 oradaz::collect::dump::ratelimit::RateLimitManager::default(),
             ),
-            concurrency_controller: Arc::new(
-                oradaz::collect::dump::concurrency::ConcurrencyController::default(),
-            ),
+            concurrency_controller,
             stats,
             config: Arc::new(config),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     )
@@ -645,6 +680,254 @@ async fn batch_timeout_second_strike_forces_single_and_replays_as_gets() {
     // Transitions did not re-count on replay.
     assert_eq!(fallback_transitions(&stats, "apiA"), 1);
     assert_eq!(fallback_transitions(&stats, "apiB"), 1);
+}
+
+/// While the service window is congestion-reduced, a batch that keeps timing
+/// out is not degraded to single requests: the URLs stay batchable and no
+/// transition is recorded.
+#[tokio::test]
+async fn no_single_fallback_while_congestion_reduced() {
+    use oradaz::collect::dump::concurrency::ConcurrencyController;
+    use oradaz::collect::dump::orchestration::events::CoordinatorEvent;
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1.0/$batch"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+        .mount(&mock_server)
+        .await;
+
+    let mut config = default_test_config();
+    config.http_timeout_seconds = Some(1);
+    let stats = Arc::new(oradaz::utils::stats::Stats::new());
+    let server = mock_server.uri();
+
+    let controller = Arc::new(ConcurrencyController::new(2, 4));
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    for api in ["a", "b", "c"] {
+        controller.report_transport_failure("graph", &[api], 0);
+    }
+    assert!(controller.congestion_reduced("graph"));
+
+    let mut queue = vec![
+        make_sub_url(&server, "apiA", "/v1.0/a"),
+        make_sub_url(&server, "apiB", "/v1.0/b"),
+    ];
+    for strike in 1..=2 {
+        let (response_tx, _response_rx) = mpsc::channel::<ResponseMsg>(8192);
+        let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(8192);
+        make_request_thread_with_controller(
+            make_batch_api_call(&server, &queue),
+            Arc::clone(&stats),
+            config.clone(),
+            response_tx,
+            update_tx,
+            Arc::clone(&controller),
+        )
+        .process()
+        .await;
+        queue = match update_rx.try_recv().expect("a RequestCompleted event") {
+            CoordinatorEvent::RequestCompleted { new_urls, .. } => new_urls,
+            _ => panic!("expected RequestCompleted after batch strike {strike}"),
+        };
+        assert_eq!(queue.len(), 2);
+        assert!(controller.congestion_reduced("graph"));
+    }
+    for url in &queue {
+        assert_eq!(url.network_retry_number, 2);
+        assert!(!url.force_single, "congestion keeps the batch");
+        assert!(url.forced_single_tracker.is_none());
+    }
+    assert_eq!(fallback_transitions(&stats, "apiA"), 0);
+    assert_eq!(fallback_transitions(&stats, "apiB"), 0);
+}
+
+/// A congestion-reduced service still degrades a batch at the normal threshold
+/// when a call sent after the failed batch was answered: the failure is local
+/// to the batch, not a saturated link.
+#[tokio::test]
+async fn batch_falls_back_when_later_call_answered() {
+    use oradaz::collect::dump::concurrency::ConcurrencyController;
+    use oradaz::collect::dump::orchestration::events::CoordinatorEvent;
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1.0/$batch"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+        .mount(&mock_server)
+        .await;
+
+    let mut config = default_test_config();
+    config.http_timeout_seconds = Some(1);
+    let stats = Arc::new(oradaz::utils::stats::Stats::new());
+    let server = mock_server.uri();
+
+    let controller = Arc::new(ConcurrencyController::new(2, 4));
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    for api in ["a", "b", "c"] {
+        controller.report_transport_failure("graph", &[api], 0);
+    }
+    assert!(controller.congestion_reduced("graph"));
+
+    let mut queue = vec![
+        make_sub_url(&server, "apiA", "/v1.0/a"),
+        make_sub_url(&server, "apiB", "/v1.0/b"),
+    ];
+    for strike in 1..=2 {
+        let (response_tx, _response_rx) = mpsc::channel::<ResponseMsg>(8192);
+        let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(8192);
+        let answerer = Arc::clone(&controller);
+        let answer_later = async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let s = answerer.next_send_seq("graph");
+            answerer.note_answered("graph", s);
+        };
+        tokio::join!(
+            make_request_thread_with_controller(
+                make_batch_api_call(&server, &queue),
+                Arc::clone(&stats),
+                config.clone(),
+                response_tx,
+                update_tx,
+                Arc::clone(&controller),
+            )
+            .process(),
+            answer_later
+        );
+        queue = match update_rx.try_recv().expect("a RequestCompleted event") {
+            CoordinatorEvent::RequestCompleted { new_urls, .. } => new_urls,
+            _ => panic!("expected RequestCompleted after batch strike {strike}"),
+        };
+        assert_eq!(queue.len(), 2);
+    }
+    for url in &queue {
+        assert!(url.force_single, "a later answered call lifts the deferral");
+        assert!(url.forced_single_tracker.is_some());
+    }
+    assert_eq!(fallback_transitions(&stats, "apiA"), 1);
+    assert_eq!(fallback_transitions(&stats, "apiB"), 1);
+}
+
+/// Locality is judged when the batch fails, not after the retry backoff: a
+/// call answered during the backoff does not lift the deferral.
+#[tokio::test(start_paused = true)]
+async fn call_answered_during_backoff_does_not_lift_deferral() {
+    use oradaz::collect::dump::concurrency::ConcurrencyController;
+    use oradaz::collect::dump::orchestration::events::CoordinatorEvent;
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1.0/$batch"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+        .mount(&mock_server)
+        .await;
+
+    let mut config = default_test_config();
+    config.http_timeout_seconds = Some(1);
+    let stats = Arc::new(oradaz::utils::stats::Stats::new());
+    let server = mock_server.uri();
+
+    let controller = Arc::new(ConcurrencyController::new(2, 4));
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    for api in ["a", "b", "c"] {
+        controller.report_transport_failure("graph", &[api], 0);
+    }
+    assert!(controller.congestion_reduced("graph"));
+
+    // This failure is the second network error: it reaches the normal
+    // threshold, whose backoff (>= 500 ms) starts after the 1 s timeout.
+    let mut queue = vec![make_sub_url(&server, "apiA", "/v1.0/a")];
+    queue[0].network_retry_number = 1;
+
+    let (response_tx, _response_rx) = mpsc::channel::<ResponseMsg>(8192);
+    let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(8192);
+    let answerer = Arc::clone(&controller);
+    let answer_during_backoff = async move {
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        let s = answerer.next_send_seq("graph");
+        answerer.note_answered("graph", s);
+    };
+    tokio::join!(
+        make_request_thread_with_controller(
+            make_batch_api_call(&server, &queue),
+            Arc::clone(&stats),
+            config.clone(),
+            response_tx,
+            update_tx,
+            Arc::clone(&controller),
+        )
+        .process(),
+        answer_during_backoff
+    );
+    queue = match update_rx.try_recv().expect("a RequestCompleted event") {
+        CoordinatorEvent::RequestCompleted { new_urls, .. } => new_urls,
+        _ => panic!("expected RequestCompleted after the batch failure"),
+    };
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].network_retry_number, 2);
+    assert!(!queue[0].force_single, "answer arrived after the failure");
+    assert!(queue[0].forced_single_tracker.is_none());
+    assert_eq!(fallback_transitions(&stats, "apiA"), 0);
+}
+
+/// Under permanent congestion the deferral is bounded: sub-URLs stay batched
+/// below the congested threshold and degrade to single at it.
+#[tokio::test(start_paused = true)]
+async fn congested_batch_still_falls_back_after_bound() {
+    use oradaz::collect::dump::concurrency::ConcurrencyController;
+    use oradaz::collect::dump::orchestration::events::CoordinatorEvent;
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1.0/$batch"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+        .mount(&mock_server)
+        .await;
+
+    let mut config = default_test_config();
+    config.http_timeout_seconds = Some(1);
+    let stats = Arc::new(oradaz::utils::stats::Stats::new());
+    let server = mock_server.uri();
+
+    let controller = Arc::new(ConcurrencyController::new(2, 4));
+    controller.acquire_slot("graph").await;
+    controller.release_slot("graph");
+    for api in ["a", "b", "c"] {
+        controller.report_transport_failure("graph", &[api], 0);
+    }
+
+    let mut queue = vec![make_sub_url(&server, "apiA", "/v1.0/a")];
+    queue[0].network_retry_number = 5;
+    // Failures 6 and 7 stay batched (above the normal threshold of 2), the 8th
+    // reaches the congested bound.
+    for (strike, expect_single) in [(6, false), (7, false), (8, true)] {
+        let (response_tx, _response_rx) = mpsc::channel::<ResponseMsg>(8192);
+        let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(8192);
+        make_request_thread_with_controller(
+            make_batch_api_call(&server, &queue),
+            Arc::clone(&stats),
+            config.clone(),
+            response_tx,
+            update_tx,
+            Arc::clone(&controller),
+        )
+        .process()
+        .await;
+        queue = match update_rx.try_recv().expect("a RequestCompleted event") {
+            CoordinatorEvent::RequestCompleted { new_urls, .. } => new_urls,
+            _ => panic!("expected RequestCompleted after batch failure {strike}"),
+        };
+        assert!(controller.congestion_reduced("graph"));
+        assert_eq!(queue[0].network_retry_number, strike);
+        assert_eq!(queue[0].force_single, expect_single, "failure {strike}");
+        assert_eq!(
+            fallback_transitions(&stats, "apiA"),
+            u64::from(expect_single)
+        );
+    }
 }
 
 /// A later timeout on an already-forced single request keeps the flag and the
@@ -926,6 +1209,46 @@ async fn batch_timeout_does_not_strike_or_escalate() {
     );
 }
 
+/// A batch whose connection cannot be established is retried as a batch:
+/// a connect failure designates no sub-request, so it never degrades the
+/// sub-URLs to single dispatch, while the network retry count (and so the
+/// backoff) still grows.
+#[tokio::test]
+async fn connect_failure_keeps_batch() {
+    use oradaz::collect::dump::orchestration::events::CoordinatorEvent;
+    let config = default_test_config();
+    let stats = Arc::new(oradaz::utils::stats::Stats::new());
+    let mut queue = vec![
+        make_sub_url("http://127.0.0.1:1", "apiA", "/v1.0/a"),
+        make_sub_url("http://127.0.0.1:1", "apiB", "/v1.0/b"),
+    ];
+    for strike in 1..=3 {
+        let (response_tx, _response_rx) = mpsc::channel::<ResponseMsg>(64);
+        let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(64);
+        make_request_thread(
+            make_batch_api_call("http://127.0.0.1:1", &queue),
+            Arc::clone(&stats),
+            config.clone(),
+            response_tx,
+            update_tx,
+        )
+        .process()
+        .await;
+        queue = match update_rx.try_recv().expect("RequestCompleted") {
+            CoordinatorEvent::RequestCompleted { new_urls, .. } => new_urls,
+            _ => panic!("expected RequestCompleted after strike {strike}"),
+        };
+        assert_eq!(queue.len(), 2);
+    }
+    for url in &queue {
+        assert_eq!(url.network_retry_number, 3);
+        assert!(!url.force_single, "a connect failure keeps the batch");
+        assert!(url.forced_single_tracker.is_none());
+    }
+    assert_eq!(fallback_transitions(&stats, "apiA"), 0);
+    assert_eq!(fallback_transitions(&stats, "apiB"), 0);
+}
+
 /// A connection error is not a timeout: it never adds a strike. The default
 /// timeouts are kept on purpose: a refused localhost connection takes about 2 s
 /// to be reported on Windows, which a 1 s timeout would turn into a Timeout.
@@ -978,7 +1301,7 @@ async fn batch_timeout_liveness_exceeded_stalls_without_transition() {
     stats.set_liveness_ceiling_secs(1);
     stats.note_progress("graph", "apiA");
     stats.note_progress("graph", "apiB");
-    tokio::time::advance(Duration::from_secs(2)).await;
+    age_bucket(&stats, "graph", &["apiA", "apiB"], 2).await;
 
     // Closed port → instant connect error (works under paused time).
     let sub_a = make_sub_url("http://127.0.0.1:1", "apiA", "/v1.0/a");
@@ -1075,6 +1398,82 @@ async fn batch_envelope_timeout_stall_reports_no_single_timeouts() {
     }
 }
 
+/// Time a bucket spends out of flight (queued) does not count: a bucket whose
+/// last progress is far older than the ceiling, but whose activity so far is
+/// below it, is not abandoned at its first failure.
+#[tokio::test(start_paused = true)]
+async fn queued_time_does_not_trip_liveness() {
+    use oradaz::collect::dump::orchestration::events::CoordinatorEvent;
+    let config = default_test_config();
+    let stats = Arc::new(oradaz::utils::stats::Stats::new());
+    // Ceiling well above any connect or request timeout that paused time may
+    // absorb inside the span (a refused localhost connect takes ~2 s on Windows).
+    stats.set_liveness_ceiling_secs(100);
+    stats.note_progress("graph", "apiA");
+    age_bucket(&stats, "graph", &["apiA"], 50).await; // activity, below the ceiling
+    tokio::time::advance(Duration::from_secs(1000)).await; // queued, no span
+    let (response_tx, mut response_rx) = mpsc::channel::<ResponseMsg>(64);
+    let (update_tx, mut update_rx) = mpsc::channel::<CoordinatorEvent>(64);
+    make_request_thread(
+        make_batch_api_call(
+            "http://127.0.0.1:1",
+            &[make_sub_url("http://127.0.0.1:1", "apiA", "/v1.0/a")],
+        ),
+        Arc::clone(&stats),
+        config,
+        response_tx,
+        update_tx,
+    )
+    .process()
+    .await;
+    assert!(
+        response_rx.try_recv().is_err(),
+        "no LostData: the URL is re-queued"
+    );
+    match update_rx.try_recv().expect("RequestCompleted") {
+        CoordinatorEvent::RequestCompleted { new_urls, .. } => assert_eq!(new_urls.len(), 1),
+        _ => panic!("expected RequestCompleted"),
+    }
+}
+
+/// `process()` opens the liveness span: the time a call spends in flight (here
+/// a request timeout) counts toward the ceiling. Real time: the 2 s timeout
+/// carries the bucket past its 1 s ceiling.
+#[tokio::test]
+async fn in_flight_time_trips_liveness() {
+    use oradaz::collect::dump::orchestration::events::CoordinatorEvent;
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1.0/$batch"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+        .mount(&mock_server)
+        .await;
+    let mut config = default_test_config();
+    config.http_timeout_seconds = Some(2);
+    let stats = Arc::new(oradaz::utils::stats::Stats::new());
+    stats.set_liveness_ceiling_secs(1);
+    stats.note_progress("graph", "apiA");
+
+    let sub = make_sub_url(&mock_server.uri(), "apiA", "/v1.0/a");
+    let (response_tx, mut response_rx) = mpsc::channel::<ResponseMsg>(64);
+    let (update_tx, _update_rx) = mpsc::channel::<CoordinatorEvent>(64);
+    make_request_thread(
+        make_batch_api_call(&mock_server.uri(), &[sub]),
+        Arc::clone(&stats),
+        config,
+        response_tx,
+        update_tx,
+    )
+    .process()
+    .await;
+
+    match response_rx.try_recv().expect("a LostData message") {
+        ResponseMsg::LostData(err, _) => assert_eq!(err.code, "NetworkStalled"),
+        _ => panic!("expected ResponseMsg::LostData(NetworkStalled)"),
+    }
+}
+
 /// A forced-single URL abandoned as `NetworkStalled` hands its tracker to the
 /// loss chokepoint: the `LostData` error carries the URL's own tracker.
 #[tokio::test(start_paused = true)]
@@ -1086,7 +1485,7 @@ async fn forced_single_network_stalled_carries_tracker() {
     let stats = Arc::new(oradaz::utils::stats::Stats::new());
     stats.set_liveness_ceiling_secs(1);
     stats.note_progress("graph", "apiA");
-    tokio::time::advance(Duration::from_secs(2)).await;
+    age_bucket(&stats, "graph", &["apiA"], 2).await;
 
     // Closed port → instant connect error (works under paused time).
     let tracker = Arc::new(ForcedSingleTracker::new());

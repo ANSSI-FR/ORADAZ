@@ -10,7 +10,7 @@ use crate::utils::logger::{self, DumpPhase, Verbosity};
 use crate::utils::metadata::Metadata;
 use crate::utils::ui::collection_summary::{
     CollectionSummaryData, IncompleteApi, ServiceRowData, ServiceStatus, UnexpectedApiError,
-    print_collection_summary,
+    print_collection_summary, slow_network_hint,
 };
 use crate::utils::ui::{self, Icon};
 use crate::utils::writer::actor::spawn_writer_task;
@@ -229,7 +229,6 @@ pub async fn collect(
     println!("\n{}\n", ui::startup_summary(&summary_fields));
 
     let now: DateTime<Utc> = Utc::now();
-    let (_, year) = now.year_ce();
     let mut tenant: String = match &tenant.as_deref() {
         Some(t) => t.to_string(),
         None => {
@@ -446,12 +445,23 @@ pub async fn collect(
     // Full `DateTime<Utc>` (not `.time()`): a `NaiveTime` diff wraps at midnight
     // and would report a wrong/negative duration for collections crossing 00:00.
     let start: DateTime<Utc> = Utc::now();
-    if let Err(error) = dumper.dump(dump_started).await {
-        let _ = writer.set_broken().await;
+    let dump_result = dumper.dump(dump_started).await;
+    let end: DateTime<Utc> = Utc::now();
+    let times = CollectionTimes {
+        program_start,
+        collection_date: now,
+        dump_start: start,
+        dump_end: end,
+    };
+    if let Err(error) = dump_result {
+        if matches!(error, Error::Cancelled) {
+            finalize_operator_stop(&dumper, &archive_name, &times).await;
+        } else {
+            let _ = writer.set_broken().await;
+        }
         bail_fatal!(error);
     };
 
-    let end: DateTime<Utc> = Utc::now();
     logger::set_phase(DumpPhase::After);
     info!(
         "{:FL$}Finished dump using {} requests in {:02}:{:02}:{:02}",
@@ -544,35 +554,7 @@ pub async fn collect(
         println!("\n{}", ui::section_sub("Packaging results"));
     }
     let step_packaging = ui::StepLive::start("Packaging results");
-    let collection_date: String = format!(
-        "{}-{:02}-{:02} {:02}:{:02}:{:02}",
-        year,
-        now.month(),
-        now.day(),
-        now.hour(),
-        now.minute(),
-        now.second()
-    );
-    let metadata: Metadata = Metadata::new(
-        &dumper,
-        &config,
-        collection_date,
-        archive_name.clone(),
-        (end - start).num_seconds(),
-        (Utc::now() - program_start).num_seconds(),
-        // Auth + prerequisites + initial URL build: process start → dump start.
-        (start - program_start).num_seconds(),
-    );
-    match metadata.write(&writer).await {
-        Err(error) => {
-            let _ = writer.set_broken().await;
-            bail_fatal!(error);
-        }
-        Ok(s) => s,
-    };
-
-    dumper.stats.finalize(Utc::now());
-    if let Err(error) = dumper.stats.write(&writer).await {
+    if let Err(error) = write_metadata_and_stats(&dumper, &archive_name, &times).await {
         let _ = writer.set_broken().await;
         bail_fatal!(error);
     }
@@ -699,12 +681,89 @@ pub async fn collect(
         error_details: &error_details,
         incomplete_apis: &incomplete_apis,
         breaker_skipped: &breaker_skipped,
+        slow_network_hint: slow_network_hint(
+            Config::force_http1(&config),
+            &dumper.concurrency_controller.get_all_congestion_decreases(),
+        ),
         archive_path: &final_path,
         size_mib,
         duration_secs,
         total_http_requests: dumper.requests_number,
         verbosity,
     });
+
+    // A collection ended by the maximum duration may have aborted an operator
+    // prompt, leaving a thread blocked reading stdin that the runtime would wait
+    // for at shutdown. The deadline alone is enough to exit, so a stdin read site
+    // that does not report itself is covered too. The archive is finalized and
+    // the summary printed: nothing is left to run.
+    if dumper.stop.reason() == Some(crate::collect::dump::stop::StopReason::Deadline)
+        || crate::utils::stdin_read::operator_read_abandoned()
+    {
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        std::process::exit(0);
+    }
+}
+
+/// Instants that frame a collection, shared by the metadata of a finished run
+/// and of an operator-stopped one.
+pub struct CollectionTimes {
+    /// Process start (before authentication and prerequisites).
+    pub program_start: DateTime<Utc>,
+    /// Moment the archive name and `collection_date` are derived from.
+    pub collection_date: DateTime<Utc>,
+    /// Start of the dump phase.
+    pub dump_start: DateTime<Utc>,
+    /// End of the dump phase.
+    pub dump_end: DateTime<Utc>,
+}
+
+/// Writes `metadata.json` then `stats.json` into the archive. Shared by the
+/// success path and the operator-stop path so both record identical figures.
+pub async fn write_metadata_and_stats(
+    dumper: &Dumper,
+    archive_name: &str,
+    times: &CollectionTimes,
+) -> Result<(), Error> {
+    let now = times.collection_date;
+    let (_, year) = now.year_ce();
+    let collection_date: String = format!(
+        "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year,
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let metadata: Metadata = Metadata::new(
+        dumper,
+        &dumper.config,
+        collection_date,
+        archive_name.to_string(),
+        (times.dump_end - times.dump_start).num_seconds(),
+        (Utc::now() - times.program_start).num_seconds(),
+        // Auth + prerequisites + initial URL build: process start → dump start.
+        (times.dump_start - times.program_start).num_seconds(),
+    );
+    metadata.write(&dumper.writer).await?;
+    dumper.stats.finalize(Utc::now());
+    dumper.stats.write(&dumper.writer).await
+}
+
+/// Closes an operator-stopped collection: records `metadata.json` and
+/// `stats.json` for what was collected, then marks the archive `.broken`.
+/// A failure while writing them is logged and never prevents the archive from
+/// being marked broken.
+pub async fn finalize_operator_stop(dumper: &Dumper, archive_name: &str, times: &CollectionTimes) {
+    if let Err(error) = write_metadata_and_stats(dumper, archive_name, times).await {
+        warn!(
+            "{:FL$}Could not write metadata/stats for the stopped collection: {:?}",
+            "collect", error
+        );
+    }
+    let _ = dumper.writer.set_broken().await;
 }
 
 #[cfg(test)]

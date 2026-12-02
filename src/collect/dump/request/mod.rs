@@ -16,11 +16,12 @@ use crate::collect::dump::concurrency::ConcurrencyController;
 use crate::collect::dump::orchestration::events::CoordinatorEvent;
 use crate::collect::dump::ratelimit::RateLimitManager;
 use crate::collect::dump::response::ResponseMsg;
+use crate::collect::dump::stop::{StopReason, StopSignal};
 use crate::utils::client::OradazClient;
 use crate::utils::config::Config;
 use crate::utils::errors::Error;
-use crate::utils::stats::Stats;
-use crate::utils::url::ApiCall;
+use crate::utils::stats::{NetworkErrorKind, Stats};
+use crate::utils::url::{ApiCall, declared_http_timeout_secs};
 
 use dashmap::DashMap;
 use log::{debug, error, trace};
@@ -46,6 +47,16 @@ pub static RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
 /// envelope, so its sub-URLs degrade to unit requests. Private to the request
 /// module — the flip happens only in `RequestsThread::finalize_retry`.
 pub(in crate::collect::dump::request) const BATCH_SINGLE_FALLBACK_AFTER_NETWORK_ERRORS: usize = 2;
+
+/// Network-error count at which a batch's sub-URLs degrade to single requests
+/// while their service is congestion-reduced. Degrading multiplies requests, so
+/// it is deferred on a saturated link, but only up to this bound: a sub-URL that
+/// keeps failing is still handed to the single-request budget and escalation,
+/// which guarantee its abandonment. The deferral applies only while no call of
+/// the service sent after the failed batch has received an HTTP response: such
+/// a response shows the failure is local to the batch, not a saturated link.
+pub(in crate::collect::dump::request) const CONGESTED_BATCH_FALLBACK_AFTER_NETWORK_ERRORS: usize =
+    8;
 
 /// Instantaneous count of request slots currently sleeping in a retry/cooldown
 /// backoff. Each counted slot holds an AIMD concurrency permit while its worker
@@ -92,6 +103,44 @@ impl Drop for BackoffGuard {
     }
 }
 
+/// What a transport failure feeds, decided from the failure class alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportAccounting {
+    /// The failure may be reported to the concurrency controller as congestion.
+    pub congestion: bool,
+    /// The failure may consume the per-URL `networkRetryLimit` budget (subject
+    /// to the window being stable when it was sent).
+    pub stable_budget: bool,
+    /// The failure escalates the URL's next timeout.
+    pub timeout_strike: bool,
+}
+
+/// Classifies a transport failure. A failure that happened while establishing
+/// the connection (`connect_failed`, including a connect timeout, which is
+/// also reported as a timeout) says nothing about the server's response time:
+/// it feeds neither congestion, the retry budget, nor timeout escalation.
+/// Otherwise only a timeout of a single request counts towards the budget and
+/// the escalation, and any non-connect failure may be reported as congestion.
+pub fn transport_accounting(
+    kind: NetworkErrorKind,
+    connect_failed: bool,
+    is_batch: bool,
+) -> TransportAccounting {
+    if connect_failed {
+        return TransportAccounting {
+            congestion: false,
+            stable_budget: false,
+            timeout_strike: false,
+        };
+    }
+    let single_timeout = kind == NetworkErrorKind::Timeout && !is_batch;
+    TransportAccounting {
+        congestion: kind != NetworkErrorKind::Connect,
+        stable_budget: single_timeout,
+        timeout_strike: single_timeout,
+    }
+}
+
 /// Timeout (seconds) for a single request whose URL already timed out
 /// `strikes` times as a single request: the base timeout doubled per strike,
 /// bounded by `cap` (`httpTimeoutMaxSeconds`), and never below the base
@@ -107,18 +156,17 @@ pub fn escalated_timeout_secs(base: u64, strikes: usize, cap: u64) -> u64 {
 
 /// Base timeout (seconds) of a request whose URLs carry the given
 /// `api_behavior` maps: the service timeout, raised — never lowered — to
-/// the largest valid `http_timeout_seconds` declared among them. A batch
-/// envelope passes the maps of all its sub-URLs; a single request passes
-/// its own. Non-numeric, empty or zero values are ignored.
+/// the largest valid `http_timeout_seconds` declared among them. A single
+/// request passes its own map; a batch envelope passes the maps of its
+/// sub-URLs, none of which declares that key, so it gets the service timeout.
+/// Non-numeric, empty or zero values are ignored.
 pub fn api_timeout_base_secs<'a>(
     service_timeout: u64,
     behaviors: impl IntoIterator<Item = &'a std::collections::HashMap<String, String>>,
 ) -> u64 {
     behaviors
         .into_iter()
-        .filter_map(|b| b.get("http_timeout_seconds"))
-        .filter_map(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v > 0)
+        .filter_map(declared_http_timeout_secs)
         .fold(service_timeout, u64::max)
 }
 
@@ -159,6 +207,9 @@ pub struct RequestExecutionContext {
     /// consulted inside the executor without threading `Arc<Config>` through
     /// every call site.
     pub config: Arc<Config>,
+    /// Stop request shared with the coordinator: once set, workers that have
+    /// not yet sent their HTTP request no longer send it.
+    pub stop: Arc<StopSignal>,
 }
 
 /// The core request dispatcher that orchestrates API call execution.
@@ -228,6 +279,7 @@ impl RequestModule {
                 msg = receiver.recv() => match msg {
                     Some(RequestMsg::Terminate) => {
                         debug!("{:FL$}Received Terminate message", "RequestModule");
+                        context.stop.trigger(StopReason::OperatorStop);
                         break;
                     }
                     Some(RequestMsg::ApiCall(next_api_call)) => {

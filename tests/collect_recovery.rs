@@ -11,6 +11,7 @@ use oradaz::collect::dump::orchestration::prereq_task::prompt_and_resume_task;
 use oradaz::collect::dump::ratelimit::RateLimitManager;
 use oradaz::collect::dump::request::{RequestMsg, RequestsThread};
 use oradaz::collect::dump::response::ResponseMsg;
+use oradaz::collect::dump::stop::StopSignal;
 use oradaz::utils::client::OradazClient;
 use oradaz::utils::url::{ApiCall, Url};
 use oradaz::utils::writer::actor::spawn_writer_task;
@@ -78,6 +79,7 @@ fn create_test_url(service: &str) -> Url {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -112,6 +114,7 @@ async fn test_token_expiration_recovery() {
             concurrency_controller: Arc::new(ConcurrencyController::default()),
             stats: Arc::new(oradaz::utils::stats::Stats::new()),
             config: Arc::new(default_test_config()),
+            stop: Arc::new(oradaz::collect::dump::stop::StopSignal::new()),
         },
         Box::new(api_call),
     );
@@ -214,6 +217,7 @@ async fn test_retry_limit_enforcement() {
             &response_tx,
             &progress_state,
             &paused_services,
+            &StopSignal::new(),
         )
         .await
         .unwrap();
@@ -242,6 +246,7 @@ async fn test_retry_limit_enforcement() {
         &response_tx,
         &progress_state,
         &paused_services,
+        &StopSignal::new(),
     )
     .await
     .unwrap();
@@ -319,6 +324,7 @@ async fn test_prerequisite_recovery_loop() {
         &response_tx,
         &progress_state,
         &paused_services,
+        &StopSignal::new(),
     )
     .await
     .unwrap();
@@ -335,6 +341,7 @@ async fn test_prerequisite_recovery_loop() {
         &response_tx,
         &progress_state,
         &paused_services,
+        &StopSignal::new(),
     )
     .await
     .unwrap();

@@ -1,6 +1,8 @@
 // Post-collection summary printed to the terminal after a successful dump.
 use crate::utils::ui::{Paint, UiMode, dim, mode, paint};
 
+use std::collections::HashMap;
+
 /// Width of the title text used for the box header padding (raw text, before
 /// any ANSI styling is applied).
 const HEADER_COMPLETE: &str = "  COLLECTION COMPLETE";
@@ -80,6 +82,8 @@ pub fn lost_reason(code: &str) -> &'static str {
         "UnknownApiCallCreationError" => "request could not be built",
         "ThrottleStalled" => "throttled — no progress within liveness ceiling",
         "NetworkStalled" => "network failure — no progress within liveness ceiling",
+        "NetworkRetryLimit" => "request timeouts persisted at a stable concurrency",
+        "DumpDeadline" => "maximum collection duration reached",
         _ => "not collected",
     }
 }
@@ -97,12 +101,30 @@ pub struct CollectionSummaryData<'a> {
     /// schema-declared expected error, so these are saved round-trips, not
     /// missing data — they never make the header read "PARTIAL".
     pub breaker_skipped: &'a [(String, usize)],
+    /// Whether to suggest `forceHttp1` (see [`slow_network_hint`]).
+    pub slow_network_hint: bool,
     pub archive_path: &'a str,
     pub size_mib: f64,
     pub duration_secs: i64,
     pub total_http_requests: usize,
     /// CLI verbosity level (0 = quiet, 1 = -v, …)
     pub verbosity: u8,
+}
+
+/// Minimum number of transport-driven window halvings on one service for the
+/// summary to suggest `forceHttp1`. A single HTTP/2 connection reset fails every
+/// stream at once and can halve a window once on a healthy link.
+const SLOW_NETWORK_MIN_DECREASES: u64 = 2;
+
+/// True when the end-of-collection summary suggests `forceHttp1`: the client
+/// was not already HTTP/1.1-only and at least one service had its window
+/// halved at least twice on transport failures (timeouts or resets without
+/// throttling).
+pub fn slow_network_hint(force_http1: bool, congestion_decreases: &HashMap<String, u64>) -> bool {
+    !force_http1
+        && congestion_decreases
+            .values()
+            .any(|&n| n >= SLOW_NETWORK_MIN_DECREASES)
 }
 
 /// Format a non-negative integer with a space as the thousands separator.
@@ -245,6 +267,11 @@ fn print_color(data: &CollectionSummaryData<'_>) {
         println!("  {}", dim("─"));
     }
 
+    if data.slow_network_hint {
+        print_slow_network_block();
+        println!("  {}", dim("─"));
+    }
+
     // Archive, duration, and request count
     println!(
         "  Archive    : {} ({:.1} MiB)",
@@ -357,6 +384,17 @@ fn print_breaker_block(data: &CollectionSummaryData<'_>) {
     );
 }
 
+/// `forceHttp1` suggestion block, identical in color and no-color modes.
+fn print_slow_network_block() {
+    println!(
+        "  Slow network: requests timed out or were reset without throttling, so concurrency was reduced."
+    );
+    println!(
+        "     If collections from this machine are often slow, set <forceHttp1>true</forceHttp1> in the config file"
+    );
+    println!("     (avoid it behind a proxy that limits the number of connections).");
+}
+
 fn print_error_block_color(data: &CollectionSummaryData<'_>) {
     let warn_icon = paint(Paint::Yellow, "⚠");
 
@@ -452,6 +490,11 @@ fn print_no_color(data: &CollectionSummaryData<'_>) {
 
     if !data.breaker_skipped.is_empty() {
         print_breaker_block(data);
+        println!("  ---");
+    }
+
+    if data.slow_network_hint {
+        print_slow_network_block();
         println!("  ---");
     }
 
@@ -690,8 +733,16 @@ mod tests {
         );
         assert_eq!(lost_reason("MissingBatchData"), "internal batch error");
         assert_eq!(
+            lost_reason("NetworkRetryLimit"),
+            "request timeouts persisted at a stable concurrency"
+        );
+        assert_eq!(
             lost_reason("UnknownApiCallCreationError"),
             "request could not be built"
+        );
+        assert_eq!(
+            lost_reason("DumpDeadline"),
+            "maximum collection duration reached"
         );
     }
 
@@ -720,5 +771,26 @@ mod tests {
             code: "UnknownApiCallCreationError".to_string(),
         };
         assert_eq!(incomplete_label(&no_api), "graph");
+    }
+
+    fn decreases(pairs: &[(&str, u64)]) -> HashMap<String, u64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    #[test]
+    fn slow_network_hint_needs_two_transport_halvings_on_one_service() {
+        assert!(slow_network_hint(false, &decreases(&[("graph", 2)])));
+        assert!(!slow_network_hint(false, &decreases(&[("graph", 1)])));
+        // The threshold applies per service, not to the sum.
+        assert!(!slow_network_hint(
+            false,
+            &decreases(&[("graph", 1), ("exchange", 1)])
+        ));
+        assert!(!slow_network_hint(false, &HashMap::new()));
+    }
+
+    #[test]
+    fn slow_network_hint_is_off_when_http1_is_already_forced() {
+        assert!(!slow_network_hint(true, &decreases(&[("graph", 3)])));
     }
 }

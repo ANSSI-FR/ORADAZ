@@ -5,7 +5,7 @@ use crate::utils::errors::Error;
 use crate::{APP_USER_AGENT, FL};
 
 use log::{debug, error};
-use reqwest::Client;
+use reqwest::{Client, ClientBuilder};
 use reqwest::{Proxy, Url};
 use std::time::Duration;
 
@@ -27,6 +27,16 @@ fn imds_no_proxy() -> Option<reqwest::NoProxy> {
         hosts.push_str(host);
     }
     reqwest::NoProxy::from_string(&hosts)
+}
+
+/// Restricts the builder to HTTP/1.1 when `force_http1` is set, so requests
+/// spread over several TCP connections instead of one multiplexed HTTP/2 one.
+fn with_http_version(builder: ClientBuilder, force_http1: bool) -> ClientBuilder {
+    if force_http1 {
+        builder.http1_only()
+    } else {
+        builder
+    }
 }
 
 impl OradazClient {
@@ -51,6 +61,14 @@ impl OradazClient {
             Some(s) => s,
             None => APP_USER_AGENT,
         };
+
+        let force_http1 = Config::force_http1(config);
+        if force_http1 {
+            debug!(
+                "{:FL$}HTTP/1.1 forced by configuration (forceHttp1)",
+                "OradazClient"
+            );
+        }
 
         let client: Client = match proxy.trim().is_empty() {
             false => {
@@ -92,15 +110,14 @@ impl OradazClient {
                         return Err(Error::ProxyCreation);
                     }
                 };
-                let c: Client = match Client::builder()
+                let builder = Client::builder()
                     .user_agent(user_agent)
                     .proxy(prox)
                     .timeout(Duration::from_secs(Config::http_timeout_seconds(config)))
                     .connect_timeout(Duration::from_secs(Config::http_connect_timeout_seconds(
                         config,
-                    )))
-                    .build()
-                {
+                    )));
+                let c: Client = match with_http_version(builder, force_http1).build() {
                     Ok(cl) => cl,
                     Err(err) => {
                         error!("{:FL$}Could not create client with a proxy", "OradazClient");
@@ -114,15 +131,14 @@ impl OradazClient {
                 c
             }
             true => {
-                let c: Client = match Client::builder()
+                let builder = Client::builder()
                     .user_agent(user_agent)
                     .no_proxy()
                     .timeout(Duration::from_secs(Config::http_timeout_seconds(config)))
                     .connect_timeout(Duration::from_secs(Config::http_connect_timeout_seconds(
                         config,
-                    )))
-                    .build()
-                {
+                    )));
+                let c: Client = match with_http_version(builder, force_http1).build() {
                     Ok(cl) => cl,
                     Err(err) => {
                         error!(
@@ -183,6 +199,9 @@ mod tests {
             retry_backoff_cap_ms: None,
             prereq_recheck_cache_secs: None,
             liveness_ceiling_secs: None,
+            max_dump_duration_secs: None,
+            network_retry_limit: None,
+            force_http1: None,
             service_overrides: None,
             default_retry_after_seconds: None,
             emergency_accounts_custom_attributes: None,
@@ -233,6 +252,9 @@ mod tests {
             retry_backoff_cap_ms: None,
             prereq_recheck_cache_secs: None,
             liveness_ceiling_secs: None,
+            max_dump_duration_secs: None,
+            network_retry_limit: None,
+            force_http1: None,
             service_overrides: None,
             default_retry_after_seconds: None,
             emergency_accounts_custom_attributes: None,

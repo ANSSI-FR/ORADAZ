@@ -372,7 +372,7 @@ fn compare_config_changes_lists_diffs_only() {
 
 #[test]
 fn compare_config_changes_includes_liveness_ceiling_secs() {
-    // liveness_ceiling_secs is a tuning field (the sole transient-retry bound and
+    // liveness_ceiling_secs is a tuning field (a transient-retry bound and
     // an A/B knob); a pair differing only in it must appear under CONFIG CHANGES.
     let a = make_source(
         json!({}),

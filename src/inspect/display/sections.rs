@@ -742,6 +742,10 @@ pub const TUNING_DEFAULTS: &[(&str, u64)] = &[
     ("retry_backoff_cap_ms", 8000),
     ("response_workers_max", 0),
     ("expected_error_breaker_threshold", 25),
+    ("network_retry_limit", 6),
+    ("max_dump_duration_secs", 0),
+    // Boolean knob, shown as 0 (off) / 1 (on).
+    ("force_http1", 0),
 ];
 
 pub fn print_config_section(
@@ -896,7 +900,10 @@ fn print_performance_tuning(config: Option<&Value>, all: bool, out: &mut Vec<Str
     let rows: Vec<TuningRow> = TUNING_DEFAULTS
         .iter()
         .map(|(field, default)| {
-            let effective = c.get(field).and_then(|v| v.as_u64()).unwrap_or(*default);
+            let effective = c
+                .get(field)
+                .and_then(|v| v.as_u64().or_else(|| v.as_bool().map(u64::from)))
+                .unwrap_or(*default);
             TuningRow {
                 field,
                 effective,

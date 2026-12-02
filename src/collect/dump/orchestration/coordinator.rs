@@ -7,6 +7,7 @@ use crate::collect::dump::orchestration::prereq_task::{
 };
 use crate::collect::dump::request::RequestMsg;
 use crate::collect::dump::response::ResponseMsg;
+use crate::collect::dump::stop::StopReason;
 use crate::utils::config::Config;
 use crate::utils::errors::Error;
 use crate::utils::logger::clear_progress_line;
@@ -31,9 +32,12 @@ use tokio::task::JoinSet;
 /// service mid-collection. Sibling of the startup `MAX_PREREQ_RETRIES`. Kept
 /// small (and deliberately NOT tied to `rateLimitRetryLimit`) because the
 /// worst-case pause multiplies with `urlRetryLimit` once the service is resumed.
-const MAX_PREREQ_THROTTLE_RETRIES: usize = 10;
+pub const MAX_PREREQ_THROTTLE_RETRIES: usize = 10;
 
-/// Record one throttled prerequisite re-check for `service` and report whether
+/// Delay before re-running a prerequisite check that failed on a network error.
+const PREREQ_TRANSIENT_RETRY_SECS: u64 = 30;
+
+/// Record one throttled or network-failed prerequisite re-check for `service` and report whether
 /// the bounded budget (`cap`) is now exhausted. On exhaustion the entry is
 /// *kept* at `cap` (not removed) so the burned state persists: the
 /// `PotentialPrerequisiteError` handler checks this value before spawning a
@@ -101,9 +105,12 @@ fn sample_memory(dumper: &Dumper) {
     // slowdown in time when cross-read with `windows=`/`backoff=`/`writer_q=`.
     // `resp_sem_wait=` is the cumulative wait (ms) for a response-worker permit
     // (`responseWorkersMax`); `breaker=` the number of buckets skipped by the
-    // expected-error breaker so far.
+    // expected-error breaker so far. `dropped_logs=` counts log lines dropped
+    // because of writer backpressure or a closed writer; `rx_body_bytes=` is the cumulative
+    // decoded (decompressed) response body bytes, not the bytes received on the
+    // wire: with gzip it exceeds the real link throughput.
     debug!(
-        "{:FL$}Memory sample: RSS={} pool_total={} pool_top={} req_inflight={} resp_inflight={} writer_q={}% writer_bytes={} backoff={} windows={} inflight={} written={} written_bytes={} resp_sem_wait={} breaker={}",
+        "{:FL$}Memory sample: RSS={} pool_total={} pool_top={} req_inflight={} resp_inflight={} writer_q={}% writer_bytes={} backoff={} windows={} inflight={} written={} written_bytes={} resp_sem_wait={} breaker={} dropped_logs={} rx_body_bytes={}",
         "Dumper",
         rss.map(sysmem::format_bytes)
             .unwrap_or_else(|| "n/a".to_string()),
@@ -119,7 +126,9 @@ fn sample_memory(dumper: &Dumper) {
         sysmem::written_entries(),
         sysmem::written_bytes(),
         sysmem::resp_sem_wait_ms_total(),
-        dumper.stats.breaker_tripped_count()
+        dumper.stats.breaker_tripped_count(),
+        crate::utils::writer::actor::dropped_log_count(),
+        dumper.stats.body_bytes_total()
     );
 }
 
@@ -215,15 +224,15 @@ pub async fn coordinate(
     // the stale token and immediately raise another expiration.
     let mut token_refresh_in_flight: HashSet<Arc<str>> = HashSet::new();
     // Timestamp of the last successful prereq re-check per service. Used to
-    // short-circuit redundant re-checks when a burst of 4xx responses lands on
+    // short-circuit redundant re-checks when a burst of 403 responses lands on
     // the same service within `prereqRecheckCacheSecs` of the last success.
-    // When a 4xx arrives within that window, the URL keeps consuming its own
+    // When a 403 arrives within that window, the URL keeps consuming its own
     // `urlRetryLimit` budget (and eventually hits UrlRetryLimit) instead of
     // re-spawning a check that we already know would pass.
     let mut prereq_last_success: HashMap<Arc<str>, Instant> = HashMap::new();
-    // Consecutive throttled prerequisite re-checks per service. Bounds the
-    // `PrereqOutcome::Throttled` retry loop so a persistently rate-limited
-    // re-check cannot live-lock the run (see `record_prereq_throttle`).
+    // Consecutive throttled or network-failed prerequisite re-checks per service.
+    // Bounds the `Throttled`/`Transient` retry loop so a persistently rate-limited
+    // or unreachable re-check cannot live-lock the run (see `record_prereq_throttle`).
     let mut prereq_throttle_attempts: HashMap<Arc<str>, usize> = HashMap::new();
     // (service, api) buckets whose expected-error breaker fired. Their pool
     // URLs were dropped when the trip event arrived; this set keeps filtering
@@ -243,7 +252,46 @@ pub async fn coordinate(
     sample_memory(dumper);
     let mut last_mem_sample = Instant::now();
 
+    // Optional maximum collection duration (0 = disabled), measured from the
+    // coordinator's start. Reaching it triggers the shared stop with
+    // `StopReason::Deadline`; the loop then runs on until the normal end
+    // condition, the dispatcher having converted the pool into losses.
+    // Measured on the tokio clock so that it follows a paused test clock.
+    let started = tokio::time::Instant::now();
+    let max_duration = Duration::from_secs(Config::max_dump_duration_secs(&dumper.config));
+    let stop = Arc::clone(&dumper.stop);
+    // True once the maximum duration was reached. From then on every pause
+    // source is gone and no new one may start: prerequisite re-checks, token
+    // refreshes and prompts only delay a collection that is already ending.
+    let deadline_reached = || stop.reason() == Some(StopReason::Deadline);
+
     loop {
+        if !max_duration.is_zero()
+            && started.elapsed() >= max_duration
+            && stop.reason().is_none()
+            && !terminate_requested
+        {
+            warn!(
+                "{:FL$}Maximum collection duration reached ({}s): stopping; URLs not yet collected are recorded as lost (DumpDeadline)",
+                "Dumper",
+                max_duration.as_secs()
+            );
+            stop.trigger(StopReason::Deadline);
+            // Aborting the tasks releases an interactive prompt's `PauseGuard`.
+            // They are reaped here so their cancellation is not reported by the
+            // `join_next` arm below as a failed task.
+            background_tasks.abort_all();
+            while background_tasks.join_next().await.is_some() {}
+            for service in prereq_in_flight.drain() {
+                if !token_refresh_in_flight.contains(&service) {
+                    dumper.stats.note_service_resumed(&service);
+                }
+            }
+            for service in token_refresh_in_flight.drain() {
+                dumper.stats.note_service_resumed(&service);
+            }
+        }
+
         // Periodic memory-observability sample (RSS + URL pool + response
         // workers), logged at debug for after-the-fact diagnosis. Gated to
         // MEM_SAMPLE_INTERVAL so it costs ~nothing during event bursts.
@@ -289,6 +337,7 @@ pub async fn coordinate(
                     &response_sender,
                     &progress_state,
                     &dispatch_skip,
+                    &stop,
                 )
                 .await
             {
@@ -386,8 +435,19 @@ pub async fn coordinate(
         } else {
             stall_timeout
         };
+        // Wake exactly when the maximum duration is reached, whatever the
+        // stall timeout. Like an early poll, this wake is expected, not a stall.
+        let mut wait = Duration::from_secs(recv_timeout);
+        let mut early_poll = early_poll;
+        if !max_duration.is_zero() && stop.reason().is_none() {
+            let remaining = max_duration.saturating_sub(started.elapsed());
+            if remaining <= wait {
+                wait = remaining;
+                early_poll = true;
+            }
+        }
         let recv_result = if tasks_empty {
-            tokio::time::timeout(Duration::from_secs(recv_timeout), event_receiver.recv()).await
+            tokio::time::timeout(wait, event_receiver.recv()).await
         } else {
             tokio::select! {
                 biased;
@@ -410,7 +470,7 @@ pub async fn coordinate(
                         _ => continue,
                     }
                 }
-                r = tokio::time::timeout(Duration::from_secs(recv_timeout), event_receiver.recv()) => r,
+                r = tokio::time::timeout(wait, event_receiver.recv()) => r,
             }
         };
 
@@ -559,6 +619,11 @@ pub async fn coordinate(
                                         "Dumper", service
                                     );
                                 }
+                            } else if deadline_reached() {
+                                trace!(
+                                    "{:FL$}Maximum collection duration reached: no prereq re-check for {:?}",
+                                    "Dumper", service
+                                );
                             } else if prereq_in_flight.contains(&service)
                                 || token_refresh_in_flight.contains(&service)
                             {
@@ -643,7 +708,12 @@ pub async fn coordinate(
                             // simultaneous expirations for one service spawn exactly
                             // one refresh task (which itself double-checks under
                             // `refresh_lock`).
-                            if token_refresh_in_flight.insert(Arc::clone(&service)) {
+                            if deadline_reached() {
+                                trace!(
+                                    "{:FL$}Maximum collection duration reached: no token refresh for {:?}",
+                                    "Dumper", service
+                                );
+                            } else if token_refresh_in_flight.insert(Arc::clone(&service)) {
                                 dumper.stats.record_token_refresh(&service);
                                 if !prereq_in_flight.contains(&service) {
                                     dumper.stats.note_service_paused(&service);
@@ -733,6 +803,20 @@ pub async fn coordinate(
                             }
                         }
 
+                        // Outcomes of pause sources that were still queued when the
+                        // maximum duration was reached: their service is no longer
+                        // paused and must not be paused again.
+                        CoordinatorEvent::PrereqResult(..)
+                        | CoordinatorEvent::ResumeService(_)
+                        | CoordinatorEvent::TokenRefreshFailed { .. }
+                            if deadline_reached() =>
+                        {
+                            trace!(
+                                "{:FL$}Maximum collection duration reached: ignoring a pending pause-source event",
+                                "Dumper"
+                            );
+                        }
+
                         CoordinatorEvent::PrereqResult(service, outcome) => match outcome {
                             PrereqOutcome::Success => {
                                 info!(
@@ -749,7 +833,13 @@ pub async fn coordinate(
                                 prereq_throttle_attempts.remove(&service);
                                 prereq_last_success.insert(Arc::clone(&service), Instant::now());
                             }
-                            PrereqOutcome::Throttled(sec) => {
+                            retry @ (PrereqOutcome::Throttled(_) | PrereqOutcome::Transient(_)) => {
+                                // A network error is retried exactly like a throttle:
+                                // same budget, same abandon-and-resume on exhaustion.
+                                let (sec, transient) = match retry {
+                                    PrereqOutcome::Throttled(sec) => (sec, false),
+                                    _ => (PREREQ_TRANSIENT_RETRY_SECS, true),
+                                };
                                 if record_prereq_throttle(
                                     &mut prereq_throttle_attempts,
                                     &service,
@@ -760,26 +850,40 @@ pub async fn coordinate(
                                     // forever, keeping the service paused and the run
                                     // live-locked. Stop re-checking and resume dispatch.
                                     // Termination is then guaranteed by the normal
-                                    // per-URL machinery: each resumed 4xx runs
+                                    // per-URL machinery: each resumed 403 runs
                                     // `prepare_retries` (advancing `retry_number`) before
                                     // re-raising the prereq error, so every URL is
                                     // abandoned after `urlRetryLimit` (→ UrlRetryLimit
                                     // DumpError) and the queue drains; a 429 on resume
                                     // drains the rate-limit budget instead.
-                                    warn!(
-                                        "{:FL$}Prerequisite re-check for {:?} stayed throttled for {} attempts; abandoning the re-check and resuming dispatch (its URLs will drain their own retry budget)",
-                                        "Dumper", service, MAX_PREREQ_THROTTLE_RETRIES
-                                    );
+                                    if transient {
+                                        warn!(
+                                            "{:FL$}Prerequisite re-check for {:?} hit network errors on {} attempts; abandoning the re-check and resuming dispatch (its URLs will drain their own retry budget)",
+                                            "Dumper", service, MAX_PREREQ_THROTTLE_RETRIES
+                                        );
+                                    } else {
+                                        warn!(
+                                            "{:FL$}Prerequisite re-check for {:?} stayed throttled for {} attempts; abandoning the re-check and resuming dispatch (its URLs will drain their own retry budget)",
+                                            "Dumper", service, MAX_PREREQ_THROTTLE_RETRIES
+                                        );
+                                    }
                                     if prereq_in_flight.remove(&service)
                                         && !token_refresh_in_flight.contains(&service)
                                     {
                                         dumper.stats.note_service_resumed(&service);
                                     }
                                 } else {
-                                    debug!(
-                                        "{:FL$}Prereq throttled for {:?}, sleeping {}s then retrying",
-                                        "Dumper", service, sec
-                                    );
+                                    if transient {
+                                        debug!(
+                                            "{:FL$}Prereq re-check for {:?} hit a network error, sleeping {}s then retrying",
+                                            "Dumper", service, sec
+                                        );
+                                    } else {
+                                        debug!(
+                                            "{:FL$}Prereq throttled for {:?}, sleeping {}s then retrying",
+                                            "Dumper", service, sec
+                                        );
+                                    }
                                     let sender = event_sender.clone();
                                     let svc = Arc::clone(&service);
                                     background_tasks.spawn(async move {

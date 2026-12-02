@@ -15,8 +15,9 @@ use dashmap::DashMap;
 use log::{debug, error};
 use serde::{Serialize, Serializer, ser::SerializeMap, ser::SerializeSeq};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::time::Instant;
 
 /// Transport-failure cause buckets for the per-service network-error breakdown.
@@ -47,17 +48,20 @@ pub struct Stats {
     pub prereq_rechecks: DashMap<String, AtomicUsize>,
     pub started_at: Mutex<DateTime<Utc>>,
     pub ended_at: Mutex<Option<DateTime<Utc>>>,
-    /// Per-bucket (`"{service}/{api}"`) timestamp of the last *progress* — a 2xx
-    /// response that wrote data — or, for a bucket that has never succeeded, its
-    /// first transient (429 / network) failure. Backs the per-bucket **liveness
-    /// ceiling**, the only bound on transient retries (429 / network are not
-    /// abandoned on a fixed count): a transient retry is abandoned *only* when
-    /// its bucket has made no progress for `liveness_ceiling_secs`. A draining
-    /// bucket keeps resetting this and is
-    /// never dropped; a genuinely stalled endpoint is still bounded. In-memory
-    /// only (not in `stats.json`). Uses `tokio::time::Instant` so tests can drive
-    /// it with `tokio::time::pause`/`advance`.
-    progress: DashMap<String, Instant>,
+    /// Per-bucket (`"{service}/{api}"`) liveness clock. Backs the per-bucket
+    /// **liveness ceiling**, which bounds transient retries (429 / network are
+    /// not abandoned on a fixed count, apart from single-request timeouts at a
+    /// stable concurrency, see `networkRetryLimit`): a transient retry is
+    /// abandoned only when its bucket has spent `liveness_ceiling_secs` of
+    /// *activity time* without progress. Activity time is the wall time covered
+    /// by at least one open [`LivenessActivity`] span of the bucket; time spent
+    /// queued or waiting for a slot is not counted. Progress (a 2xx that wrote
+    /// data, or an `$expand` page answered 2xx on which no parent has a child)
+    /// resets the count, so a draining bucket is never dropped. A bucket that
+    /// never had a span is never abandoned. In-memory only (not in
+    /// `stats.json`). Uses `tokio::time::Instant` so tests can drive it with
+    /// `tokio::time::pause`/`advance`.
+    liveness: DashMap<String, LivenessClock>,
     /// No-progress ceiling (seconds) for the liveness check; `0` disables
     /// abandonment (the value tests use when not exercising liveness). Set once
     /// at dump startup from `livenessCeilingSecs` via `set_liveness_ceiling_secs`.
@@ -98,6 +102,9 @@ pub struct Stats {
     /// flight (no event for `stallDetectionTimeout`; the run logs and continues).
     /// Surfaced via `metadata.json` (`stall_events`).
     stall_events: AtomicUsize,
+    /// Cumulative HTTP response body bytes received. In-memory only (never
+    /// serialized); sampled into the periodic `Memory sample:` log line.
+    body_bytes: AtomicU64,
 }
 
 /// Wall-clock pause accounting for one service: the currently-open pause
@@ -379,6 +386,52 @@ fn api_key(service: &str, api: &str) -> String {
     format!("{service}/{api}")
 }
 
+/// Activity-time accounting of one bucket for the liveness ceiling.
+#[derive(Default)]
+struct LivenessClock {
+    /// Number of open activity spans covering the bucket.
+    active: usize,
+    /// Start of the current covered interval; `Some` iff `active > 0`.
+    active_since: Option<Instant>,
+    /// Covered time of closed intervals since the last progress.
+    accumulated: Duration,
+}
+
+impl LivenessClock {
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.accumulated
+            + self
+                .active_since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+}
+
+/// RAII span during which a call covering these buckets is being processed
+/// (slot held). Only time covered by at least one span counts toward the
+/// liveness ceiling. Dropping it ends the span.
+#[must_use = "dropping the span immediately ends it"]
+pub struct LivenessActivity {
+    stats: Arc<Stats>,
+    service: String,
+    apis: Vec<String>,
+}
+
+impl Drop for LivenessActivity {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        for api in &self.apis {
+            if let Some(mut clock) = self.stats.liveness.get_mut(&api_key(&self.service, api)) {
+                clock.active = clock.active.saturating_sub(1);
+                if clock.active == 0
+                    && let Some(since) = clock.active_since.take()
+                {
+                    clock.accumulated += now.saturating_duration_since(since);
+                }
+            }
+        }
+    }
+}
+
 impl Stats {
     pub fn new() -> Self {
         Self {
@@ -388,7 +441,7 @@ impl Stats {
             prereq_rechecks: DashMap::new(),
             started_at: Mutex::new(Utc::now()),
             ended_at: Mutex::new(None),
-            progress: DashMap::new(),
+            liveness: DashMap::new(),
             liveness_ceiling_secs: AtomicU64::new(0),
             breaker_threshold: AtomicUsize::new(0),
             non_http_errors: AtomicUsize::new(0),
@@ -396,6 +449,7 @@ impl Stats {
             service_pauses: DashMap::new(),
             token_refreshes: DashMap::new(),
             stall_events: AtomicUsize::new(0),
+            body_bytes: AtomicU64::new(0),
         }
     }
 
@@ -480,6 +534,17 @@ impl Stats {
         self.stall_events.load(Ordering::Relaxed)
     }
 
+    /// Add `n` decoded (decompressed) response body bytes to the run-wide total. The total is
+    /// not broken down per service: `service` only documents the call site.
+    pub fn record_body_bytes(&self, _service: &str, n: u64) {
+        self.body_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Cumulative decoded (decompressed) response body bytes over the run.
+    pub fn body_bytes_total(&self) -> u64 {
+        self.body_bytes.load(Ordering::Relaxed)
+    }
+
     /// Record one non-HTTP (`status == 0`) entry written to `errors.json`.
     pub fn record_non_http_error(&self) {
         self.non_http_errors.fetch_add(1, Ordering::Relaxed);
@@ -502,15 +567,49 @@ impl Stats {
 
     /// Set the per-bucket no-progress ceiling (seconds) for the liveness check.
     /// `0` disables transient abandonment. Called once at dump startup from the
-    /// configured `livenessCeilingSecs`. This is the sole bound on transient
-    /// retries (429 / network are not abandoned on a fixed count) — leaving it
-    /// `0` would let a never-draining bucket retry forever.
+    /// configured `livenessCeilingSecs`. It bounds transient retries (429 /
+    /// network are not abandoned on a fixed count, apart from single-request
+    /// timeouts at a stable concurrency) — leaving it `0` would let a
+    /// never-draining bucket retry forever.
     pub fn set_liveness_ceiling_secs(&self, secs: u64) {
         self.liveness_ceiling_secs.store(secs, Ordering::Relaxed);
     }
 
     pub fn set_breaker_threshold(&self, threshold: usize) {
         self.breaker_threshold.store(threshold, Ordering::Relaxed);
+    }
+
+    /// Starts an activity span for each distinct `api` of `service`.
+    pub fn liveness_activity(self: &Arc<Self>, service: &str, apis: &[&str]) -> LivenessActivity {
+        let now = Instant::now();
+        let mut distinct: Vec<String> = apis.iter().map(|a| (*a).to_string()).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        for api in &distinct {
+            let mut clock = self.liveness.entry(api_key(service, api)).or_default();
+            if clock.active == 0 {
+                clock.active_since = Some(now);
+            }
+            clock.active += 1;
+        }
+        LivenessActivity {
+            stats: Arc::clone(self),
+            service: service.to_string(),
+            apis: distinct,
+        }
+    }
+
+    /// Resets the bucket's liveness count only: the endpoint answered 2xx, so
+    /// the bucket is not stalled, but nothing was delivered, so the
+    /// expected-error breaker state is left untouched. A bucket that has never
+    /// had an activity span is left unknown.
+    pub fn note_liveness_progress(&self, service: &str, api: &str) {
+        if let Some(mut clock) = self.liveness.get_mut(&api_key(service, api)) {
+            clock.accumulated = Duration::ZERO;
+            if clock.active > 0 {
+                clock.active_since = Some(Instant::now());
+            }
+        }
     }
 
     /// Record *progress* for a bucket: a 2xx response that wrote data. Resets the
@@ -521,7 +620,7 @@ impl Stats {
     /// having delivered data, which permanently disarms the expected-error
     /// breaker for it (and restarts its streak).
     pub fn note_progress(&self, service: &str, api: &str) {
-        self.progress.insert(api_key(service, api), Instant::now());
+        self.note_liveness_progress(service, api);
         self.with_api(service, api, |stats| {
             stats.ever_wrote.store(true, Ordering::Relaxed);
             stats.expected_streak.store(0, Ordering::Relaxed);
@@ -617,20 +716,19 @@ impl Stats {
     }
 
     /// Liveness decision for a *transient* (429 / network) retry: `true` when the
-    /// bucket must be abandoned because it has made no progress for at least
-    /// `liveness_ceiling_secs`. Seeds the baseline on first call
-    /// (`or_insert(now)`), so a bucket that has never succeeded is measured from
-    /// its first transient failure, and one that has succeeded from its last
-    /// `note_progress`. Returns `false` when the ceiling is `0` (disabled). This
-    /// is the only transient-failure bound.
+    /// bucket's activity time without progress (see [`LivenessActivity`]) has
+    /// reached `liveness_ceiling_secs`. Returns `false` when the ceiling is `0`
+    /// (disabled) or the bucket never had an activity span. This is the only
+    /// transient-failure bound.
     pub fn liveness_should_abandon(&self, service: &str, api: &str) -> bool {
         let ceiling = self.liveness_ceiling_secs.load(Ordering::Relaxed);
         if ceiling == 0 {
             return false;
         }
         let now = Instant::now();
-        let baseline = *self.progress.entry(api_key(service, api)).or_insert(now);
-        now.saturating_duration_since(baseline).as_secs() >= ceiling
+        self.liveness
+            .get(&api_key(service, api))
+            .is_some_and(|clock| clock.elapsed(now).as_secs() >= ceiling)
     }
 
     /// Mark the effective start of the dump (called by the orchestrator just

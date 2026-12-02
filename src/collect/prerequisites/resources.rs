@@ -1,8 +1,8 @@
 use crate::FL;
 use crate::collect::auth::tokens::Token;
-use crate::collect::prerequisites::handle_429;
 use crate::collect::prerequisites::jwt_claims::parse_token_grants;
 use crate::collect::prerequisites::models::SubscriptionResponse;
+use crate::collect::prerequisites::{handle_5xx_at, handle_429};
 use crate::utils::errors::Error;
 
 use log::{debug, info, warn};
@@ -105,13 +105,28 @@ pub async fn check_available_subscriptions(
                     "Prerequisites"
                 );
                 debug!("{:FL$}HTTP request error: {:?}", "Prerequisites", err);
-                return Err(Error::CannotRetrieveSubscriptions);
+                return Err(Error::PrerequisiteTransport(Box::new(
+                    Error::CannotRetrieveSubscriptions,
+                )));
             }
             Ok(res) => res,
         };
         // A 429 mid-pagination propagates `TooManyRequestsDuringPrerequisites`
         // and aborts the whole enumeration (same as the single-page behavior).
         let res = handle_429(res, default_retry_after)?;
+        // An error body carries no `value`: same text and level as the
+        // missing-`value` branch below (debug when silent, warning otherwise).
+        let level = if silent {
+            log::Level::Debug
+        } else {
+            log::Level::Warn
+        };
+        let res = handle_5xx_at(
+            res,
+            level,
+            "Cannot retrieve subscriptions",
+            Error::CannotRetrieveSubscriptions,
+        )?;
         let status = res.status();
         let response: String = match res.text().await {
             Ok(s) => s,
@@ -128,7 +143,9 @@ pub async fn check_available_subscriptions(
                     );
                 }
                 debug!("{:FL$}Response text error: {:?}", "Prerequisites", err);
-                return Err(Error::CannotRetrieveSubscriptions);
+                return Err(Error::PrerequisiteTransport(Box::new(
+                    Error::CannotRetrieveSubscriptions,
+                )));
             }
         };
 

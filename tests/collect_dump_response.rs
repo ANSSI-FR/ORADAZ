@@ -61,6 +61,7 @@ fn create_test_url() -> OradazUrl {
         forced_single_tracker: None,
         post_body: None,
         timeout_strikes: 0,
+        stable_network_failures: 0,
     }
 }
 
@@ -432,14 +433,22 @@ async fn throttle_abandoned_when_bucket_stalls_past_liveness_ceiling() {
         content: json!({}),
     };
 
-    // First 429: bucket seen for the first time → re-queued, not abandoned.
+    // First 429: no activity yet on the bucket → re-queued, not abandoned.
     let urls1 = thread
         .process_single(&throttle(), &create_test_api_call(create_test_url()))
         .await;
     assert_eq!(urls1.len(), 1, "first 429 must re-queue, not abandon");
 
-    // No data written; advance past the ceiling.
-    tokio::time::advance(std::time::Duration::from_secs(101)).await;
+    // No data written; the bucket is in flight (cooldown wait) past the ceiling.
+    {
+        let svc = create_test_url().service_name;
+        let api = create_test_url().api;
+        let _span = thread
+            .context
+            .stats
+            .liveness_activity(&svc, &[api.as_str()]);
+        tokio::time::advance(std::time::Duration::from_secs(101)).await;
+    }
 
     // Second 429 on the still-stalled bucket → abandoned (no re-queue).
     let urls2 = thread
@@ -539,6 +548,42 @@ async fn process_single_successful_with_next_link_sends_new_url() {
     );
 }
 
+/// The next page keeps the parent's timeout strikes but restarts its budget of
+/// network failures at a stable concurrency.
+#[tokio::test]
+async fn next_page_starts_with_zero_stable_failures() {
+    let mut url = create_test_url();
+    url.stable_network_failures = 5;
+    url.timeout_strikes = 3;
+    let api_call = create_test_api_call(url);
+    let content = json!({
+        "@odata.nextLink": "https://graph.microsoft.com/v1.0/users?$skiptoken=abc123",
+        "value": [{"id": "user-1"}]
+    });
+    let response = Response {
+        status: 200,
+        retry_after: None,
+        content: content.clone(),
+    };
+    let (_rx, thread, _dir) = setup_response_thread(api_call.clone(), response).await;
+    let returned = thread
+        .process_single(
+            &Response {
+                status: 200,
+                retry_after: None,
+                content,
+            },
+            &api_call,
+        )
+        .await;
+    let next = returned
+        .iter()
+        .find(|u| u.url.contains("skiptoken"))
+        .expect("a next page URL");
+    assert_eq!(next.stable_network_failures, 0);
+    assert_eq!(next.timeout_strikes, 3);
+}
+
 /// note_progress discipline: a 2xx that wrote data resets the bucket's liveness
 /// timer, so an actively-draining endpoint is never abandoned. (The converse — a
 /// 429 never resets it — is covered by
@@ -557,7 +602,13 @@ async fn successful_2xx_resets_liveness_timer() {
 
     thread.context.stats.set_liveness_ceiling_secs(1);
     thread.context.stats.note_progress(&svc, &api);
-    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    {
+        let _span = thread
+            .context
+            .stats
+            .liveness_activity(&svc, &[api.as_str()]);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    }
     assert!(
         thread.context.stats.liveness_should_abandon(&svc, &api),
         "bucket must be stalled before the successful write"
@@ -569,6 +620,64 @@ async fn successful_2xx_resets_liveness_timer() {
         !thread.context.stats.liveness_should_abandon(&svc, &api),
         "a 2xx that wrote data must reset the liveness timer"
     );
+}
+
+/// A 2xx `$expand` page on which no parent has a child delivers nothing but
+/// proves the endpoint answers: it resets the bucket's liveness timer and is
+/// counted as an empty response.
+#[tokio::test(start_paused = true)]
+async fn empty_expand_page_resets_liveness_timer() {
+    let api_call = create_test_api_call(create_expand_url());
+    let response = Response {
+        status: 200,
+        retry_after: None,
+        content: json!({"value": [
+            { "id": "user-1", "registeredDevices": [] },
+            { "id": "user-2", "registeredDevices": [] }
+        ]}),
+    };
+    let (_rx, thread, _dir) = setup_response_thread(api_call.clone(), response.clone()).await;
+    let svc = api_call.url.service_name.clone();
+    let api = api_call.url.api.clone();
+
+    // The bucket has never delivered data: it is in flight past the ceiling
+    // and the expected-error breaker is still armed.
+    thread.context.stats.set_liveness_ceiling_secs(1);
+    thread.context.stats.set_breaker_threshold(1);
+    assert!(!thread.context.stats.liveness_should_abandon(&svc, &api));
+    {
+        let _span = thread
+            .context
+            .stats
+            .liveness_activity(&svc, &[api.as_str()]);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    }
+    assert!(
+        thread.context.stats.liveness_should_abandon(&svc, &api),
+        "bucket must be stalled before the empty page"
+    );
+
+    thread.process_single(&response, &api_call).await;
+
+    assert!(
+        !thread.context.stats.liveness_should_abandon(&svc, &api),
+        "a 2xx expand page without child must reset the liveness timer"
+    );
+    assert!(
+        thread
+            .context
+            .stats
+            .record_expected_error_streak(&svc, &api),
+        "an empty page delivers nothing: the expected-error breaker stays armed"
+    );
+    let stats_json = serde_json::to_value(&*thread.context.stats).unwrap();
+    let entry = stats_json["apis"]
+        .as_array()
+        .expect("apis array")
+        .iter()
+        .find(|a| a["api"] == api.as_str())
+        .expect("expand api stats entry");
+    assert_eq!(entry["empty_responses"], 1);
 }
 
 /// The counter accounting that makes network abandonment safe: a `LostData`
@@ -1332,6 +1441,114 @@ async fn unexpected_404_retries_without_prereq_failure() {
         })
         .count();
     assert_eq!(prereq, 0, "a 404 must not trigger a prerequisite re-check");
+}
+
+/// Only a 403 is a permission signal: every other unexpected 4xx consumes the
+/// standard retry budget (retry_number incremented, URL returned for
+/// re-dispatch) without a prerequisite re-check.
+#[tokio::test]
+async fn non_403_client_errors_do_not_trigger_prereq_recheck() {
+    for status in [400u16, 405, 410, 412, 422] {
+        let mut url = create_test_url();
+        url.expected_error_codes = None;
+        url.retry_number = 0;
+        let api_call = create_test_api_call(url);
+
+        let response = Response {
+            status,
+            retry_after: None,
+            content: json!({"error": {"code": "BadRequest", "message": "Rejected"}}),
+        };
+
+        let (mut rx, thread, _dir) =
+            setup_response_thread(api_call.clone(), response.clone()).await;
+        let new_urls = thread.process_single(&response, &api_call).await;
+
+        assert_eq!(
+            new_urls.len(),
+            1,
+            "status {status}: must be re-queued for a standard retry"
+        );
+        assert_eq!(
+            new_urls[0].retry_number, 1,
+            "status {status}: the standard retry increments retry_number"
+        );
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let prereq = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    CoordinatorEvent::NewError(_, ProcessError::PotentialPrerequisiteError(_))
+                )
+            })
+            .count();
+        assert_eq!(
+            prereq, 0,
+            "status {status} must not trigger a prerequisite re-check"
+        );
+    }
+}
+
+/// A batch sub-response follows the same rule as a single request: an
+/// unexpected 400 is re-queued on the standard budget, with no prerequisite
+/// re-check.
+#[tokio::test]
+async fn batch_sub_response_400_does_not_trigger_prereq_recheck() {
+    let mut url1 = create_test_url();
+    url1.expected_error_codes = None;
+    url1.retry_number = 0;
+    let api_call1 = create_test_api_call(url1.clone());
+
+    let mut initial_data = HashMap::new();
+    initial_data.insert("1".to_string(), api_call1.clone());
+
+    let batch_data = oradaz::utils::url::BatchData {
+        post_data: HashMap::new(),
+        id_field: "id".to_string(),
+        status_field: "status".to_string(),
+        retry_after_field: "retryAfter".to_string(),
+        body_field: "body".to_string(),
+        initial_data,
+    };
+
+    let mut batch_api_call = create_test_api_call(url1.clone());
+    batch_api_call.is_batch = true;
+    batch_api_call.batch_data = Some(batch_data);
+
+    let content = json!({
+        "value": [
+            { "id": "1", "status": 400, "body": {"error": {"code": "BadRequest", "message": "Rejected"}} }
+        ]
+    });
+    let response = Response {
+        status: 200,
+        retry_after: None,
+        content,
+    };
+
+    let (mut rx, thread, _dir) = setup_response_thread(batch_api_call.clone(), response).await;
+    let returned_urls = thread.process_batch().await;
+
+    assert_eq!(returned_urls.len(), 1, "the sub-URL must be re-queued");
+    assert_eq!(returned_urls[0].url, url1.url);
+    assert_eq!(
+        returned_urls[0].retry_number, 1,
+        "the standard retry increments retry_number"
+    );
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let prereq = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                CoordinatorEvent::NewError(_, ProcessError::PotentialPrerequisiteError(_))
+            )
+        })
+        .count();
+    assert_eq!(prereq, 0, "a 400 sub-response must not trigger a re-check");
 }
 
 /// Same for 409 Conflict (e.g. a transiently locked exchange mailbox): standard
@@ -2369,12 +2586,19 @@ async fn forced_single_throttle_stalled_records_one_loss() {
     let (_rx, thread, _dir) = setup_response_thread(forced_call(), throttle()).await;
     thread.context.stats.set_liveness_ceiling_secs(100);
 
-    // First 429: bucket seen for the first time → re-queued, transition open.
+    // First 429: no activity yet on the bucket → re-queued, transition open.
     let urls1 = thread.process_single(&throttle(), &forced_call()).await;
     assert_eq!(urls1.len(), 1, "first 429 must re-queue, not abandon");
     assert_eq!(thread.context.stats.total_batch_single_fallback_lost(), 0);
 
-    tokio::time::advance(std::time::Duration::from_secs(101)).await;
+    {
+        let url = create_test_url();
+        let _span = thread
+            .context
+            .stats
+            .liveness_activity(&url.service_name, &[url.api.as_str()]);
+        tokio::time::advance(std::time::Duration::from_secs(101)).await;
+    }
 
     // Second 429 past the ceiling → abandoned as ThrottleStalled.
     let urls2 = thread.process_single(&throttle(), &forced_call()).await;

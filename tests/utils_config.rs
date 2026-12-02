@@ -40,6 +40,9 @@ fn make_config_with_emergency_attr(attr: Option<String>) -> Config {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: None,
         emergency_accounts_custom_attributes: attr,
@@ -329,7 +332,7 @@ fn test_config_validation_service_override_min_only_uses_service_baseline() {
 /// A concurrency window of 0 stalls the dump (`acquire_slot` never satisfies
 /// `in_flight < current`), and `min == 0` lets `report_429` halve the window to 0.
 /// Validation must reject 0 for both the global setting and per-service overrides.
-/// `livenessCeilingSecs` is the sole bound on transient (429 / network) retries;
+/// `livenessCeilingSecs` bounds transient (429 / network) retries;
 /// `0` would let a never-draining bucket retry forever, so
 /// validate() must reject it (a positive default still applies when unset).
 #[test]
@@ -386,6 +389,25 @@ fn test_config_validation_global_min_above_service_baseline_is_ok() {
     config
         .validate()
         .expect("global min above a service baseline must pass (clamped + warned, not fatal)");
+}
+
+/// The maximum collection duration is disabled unless configured.
+#[test]
+fn max_dump_duration_defaults_to_disabled() {
+    let config = make_config_with_emergency_attr(None);
+    assert_eq!(Config::max_dump_duration_secs(&config), 0);
+    config.validate().expect("disabled limit must validate");
+}
+
+/// A limit within `httpTimeoutMaxSeconds` is only warned about, never rejected.
+#[test]
+fn max_dump_duration_within_http_timeout_max_is_ok() {
+    let mut config = make_config_with_emergency_attr(None);
+    config.max_dump_duration_secs = Some(60);
+    assert_eq!(Config::max_dump_duration_secs(&config), 60);
+    config
+        .validate()
+        .expect("maxDumpDurationSecs <= httpTimeoutMaxSeconds must pass (warned, not fatal)");
 }
 
 /// A stallDetectionTimeout below rateLimitMaxWaitSecs lets the stall watchdog
@@ -508,6 +530,9 @@ fn test_service_enable_when_service_exists() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -564,6 +589,9 @@ fn test_service_enable_when_service_disabled() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -613,6 +641,9 @@ fn test_service_enable_when_no_services() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -662,6 +693,9 @@ fn test_force_device_code_auth_true() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -711,6 +745,9 @@ fn test_force_device_code_auth_false() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -760,6 +797,9 @@ fn test_force_device_code_auth_none() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -827,6 +867,9 @@ async fn test_config_write_to_writer() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         http_timeout_max_seconds: None,
     };
@@ -937,6 +980,9 @@ fn test_service_enable_with_multiple_services() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -994,6 +1040,9 @@ fn test_config_with_proxy() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -1047,6 +1096,9 @@ fn test_config_with_listener_settings() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -1097,6 +1149,9 @@ fn test_config_validation_invalid_windows() {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: Some(30),
         emergency_accounts_custom_attributes: None,
@@ -1347,6 +1402,9 @@ fn make_config_with_app_creds(cred_type: &str, value: Option<&str>) -> Config {
         retry_backoff_cap_ms: None,
         prereq_recheck_cache_secs: None,
         liveness_ceiling_secs: None,
+        max_dump_duration_secs: None,
+        network_retry_limit: None,
+        force_http1: None,
         service_overrides: None,
         default_retry_after_seconds: None,
         emergency_accounts_custom_attributes: None,
@@ -1770,6 +1828,9 @@ fn test_complete_config_recognizes_every_known_element() {
     <retryBackoffCapMs>8000</retryBackoffCapMs>
     <prereqRecheckCacheSecs>90</prereqRecheckCacheSecs>
     <livenessCeilingSecs>900</livenessCeilingSecs>
+    <maxDumpDurationSecs>3600</maxDumpDurationSecs>
+    <networkRetryLimit>6</networkRetryLimit>
+    <forceHttp1>true</forceHttp1>
     <serviceOverrides>
         <service name="resources">
             <concurrencyMaxWindow>20</concurrencyMaxWindow>
@@ -1805,6 +1866,9 @@ fn test_complete_config_recognizes_every_known_element() {
     assert_eq!(config.retry_backoff_base_ms, Some(250));
     assert_eq!(config.retry_backoff_cap_ms, Some(8000));
     assert_eq!(config.liveness_ceiling_secs, Some(900));
+    assert_eq!(config.max_dump_duration_secs, Some(3600));
+    assert_eq!(config.network_retry_limit, Some(6));
+    assert_eq!(config.force_http1, Some(true));
     assert_eq!(config.shuffle_urls, Some(true));
     assert_eq!(config.concurrency_slow_start, Some(false));
     assert_eq!(config.response_workers_max, Some(64));
@@ -1927,4 +1991,38 @@ fn test_additional_mla_keys_parsed() {
         Some(vec!["/keys/a.pub".to_string(), "/keys/b.pub".to_string()])
     );
     assert_eq!(keys.keys, Some(vec!["raw-public-key".to_string()]));
+}
+
+/// `forceHttp1` is read from the XML root; absent, it defaults to `false`.
+#[test]
+fn force_http1_parses_from_xml() {
+    use std::fs;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let parse = |name: &str, extra: &str| {
+        let path = temp_dir.path().join(name);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <tenant>12345678-4321-4321-4321-123456789012</tenant>
+  <appId>12345678-1234-1234-1234-123456789012</appId>
+  {extra}
+</root>"#
+        );
+        fs::write(&path, &xml).expect("Failed to write config");
+        assert!(ConfigParser::unknown_root_elements(&xml).is_empty());
+        ConfigParser::new(&path.to_string_lossy())
+            .expect("Failed to create parser")
+            .deserialize()
+            .expect("Failed to deserialize config")
+    };
+
+    let forced = parse("forced.xml", "<forceHttp1>true</forceHttp1>");
+    assert_eq!(forced.force_http1, Some(true));
+    assert!(Config::force_http1(&forced));
+
+    let absent = parse("absent.xml", "");
+    assert_eq!(absent.force_http1, None);
+    assert!(!Config::force_http1(&absent));
 }

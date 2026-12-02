@@ -199,6 +199,17 @@ fn performance_tuning_default_value_substituted_when_field_null() {
     assert!(!row.contains(" * "), "default row must not carry a marker");
 }
 
+#[test]
+fn performance_tuning_shows_boolean_force_http1_as_one() {
+    let c = json!({"app_id": "x", "force_http1": true});
+    let text = rendered(None, Some(&c), false);
+    let row = text
+        .lines()
+        .find(|l| l.contains("force_http1"))
+        .expect("force_http1 differs from its default and must be listed");
+    assert!(row.contains("1 *"), "got: {row}");
+}
+
 // ─── None / fallback ─────────────────────────────────────────────────────
 
 #[test]
@@ -245,6 +256,9 @@ fn tuning_defaults_match_config_unwrap_or_literals() {
     c.retry_backoff_cap_ms = None;
     c.response_workers_max = None;
     c.expected_error_breaker_threshold = None;
+    c.network_retry_limit = None;
+    c.max_dump_duration_secs = None;
+    c.force_http1 = None;
 
     for (field, expected) in TUNING_DEFAULTS {
         let actual: u64 = match *field {
@@ -266,6 +280,9 @@ fn tuning_defaults_match_config_unwrap_or_literals() {
             "expected_error_breaker_threshold" => {
                 Config::expected_error_breaker_threshold(&c) as u64
             }
+            "network_retry_limit" => Config::network_retry_limit(&c) as u64,
+            "max_dump_duration_secs" => Config::max_dump_duration_secs(&c),
+            "force_http1" => u64::from(Config::force_http1(&c)),
             other => panic!(
                 "TUNING_DEFAULTS lists field '{other}' but no Config::{other}() exists — \
                  update this test if a new tuning knob was added, or fix the table."

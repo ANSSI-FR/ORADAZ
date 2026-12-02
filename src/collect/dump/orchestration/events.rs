@@ -22,6 +22,9 @@ pub enum PrereqOutcome {
     Failure(String),
     /// The service is rate-limited; wait the given number of seconds before retrying.
     Throttled(u64),
+    /// The check hit a network error or timeout: nothing is known about the
+    /// service's rights, so it is retried like a throttle, on the same budget.
+    Transient(String),
 }
 
 /// Events that trigger reactions in the coordinator.
